@@ -57,7 +57,7 @@ def make_message(a,job):
     token=job['token']
     if not re.fullmatch('[a-f0-9]{32}',token): raise ValueError()
     kind=job['kind']
-    category={'test':'连接测试','done':'任务完成','ask':'等待回复','live':'等待回复','notice':'请在本机处理','desktop':'任务提问'}[kind]
+    category={'test':'连接测试','done':'任务完成','ask':'等待回复','live':'等待回复','notice':'请在本机处理','desktop':'任务提问','error':'任务报错'}[kind]
     msg=EmailMessage(policy=policy.SMTP)
     msg['From']=a['user']
     msg['To']=a['to']
@@ -73,6 +73,8 @@ def make_message(a,job):
     if kind=='test': items=[('Magpie-mail-test.txt','邮件附件测试成功。\n此文件仅含示例文字，没有任何任务内容。\n'.encode())]
     if job.get('obsolete'):
         action='会话已有新一轮，请到最新一轮继续。'
+    elif kind=='error':
+        action='请打开原 Codex 会话查看详情。此邮件仅用于报告错误，不会自动重试。'
     elif not job.get('acceptReplies',True):
         action='已关闭邮件回复，请到原会话继续。'
     elif kind=='notice':

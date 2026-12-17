@@ -46,6 +46,11 @@ class Transport(unittest.TestCase):
         old=incoming()
         del old['In-Reply-To']
         self.assertEqual(parse(old)['token'],TOKEN)
+    def test_error_message_is_notification_only(self):
+        m,count,skipped=make_message(ACCOUNT,dict(kind='error',token=TOKEN,title='资料 · 任务',body='本轮任务未完成。\n\n错误码：server_overloaded\nSelected model is at capacity.',acceptReplies=False))
+        self.assertEqual((count,skipped),(0,0))
+        self.assertIn('任务报错',str(m['Subject']))
+        self.assertIn('不会自动重试',m.get_body().get_content())
     def test_identical_titles_resolve_only_the_direct_parent(self):
         a,b=TOKEN,'a'*32
         r=incoming()

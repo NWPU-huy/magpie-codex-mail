@@ -1,6 +1,6 @@
 import {expect,test,afterEach} from 'bun:test'
 import {Mail} from '../lib/engine.mjs'
-import {artifacts,answers,normalize,inspect,cleanText,threadLabel} from '../lib/rollout.mjs'
+import {artifacts,answers,normalize,inspect,cleanText,threadLabel,errorSummary} from '../lib/rollout.mjs'
 import {Database} from 'bun:sqlite'
 import {onRequest} from '../observe.hooks.mjs'
 import {randomUUID} from 'node:crypto'
@@ -42,6 +42,33 @@ test('use the current sidebar name, only the final folder, never raw prompts or 
     ].map(x=>JSON.stringify(x)).join('\n')+'\n{')
     expect(threadLabel(id,undefined,home)).toBe('小车 · 电路复查')
   }finally{db.close();rmSync(home,{recursive:true,force:true})}
+})
+test('failed model capacity creates one non-reply error notification',async()=>{
+  const f=fixture()
+  f.s.status='failed';f.s.error={codex_error_info:'server_overloaded',message:'Selected model is at capacity. Please try a different model.'}
+  f.mail.watch(f.s.thread);await f.tick();await f.tick()
+  expect(errorSummary(f.s)).toContain('Selected model is at capacity')
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0].kind).toBe('error')
+  expect(f.sent[0].acceptReplies).toBeFalse()
+  expect(f.mail.s.items[0].state).toBe('delivered')
+  expect(f.mail.s.items[0].title).toContain('文档')
+  f.mail.set({errors:false})
+  f.s.turn=randomUUID();f.s.start=now;f.s.end=now;f.s.status='failed';f.s.error={codex_error_info:'server_overloaded',message:'capacity'}
+  f.mail.watch(f.s.thread);await f.tick()
+  expect(f.sent).toHaveLength(1)
+})
+test('rollout parser preserves a server capacity error for the mail notice',()=>{
+  const root=mkdtempSync(join(tmpdir(),'mail-error-rollout-')),path=join(root,'test.jsonl'),id=randomUUID(),turn_id=randomUUID()
+  const line=(type,payload)=>JSON.stringify({type,timestamp:new Date().toISOString(),payload})+'\n'
+  try{
+    writeFileSync(path,line('session_meta',{id,source:'vscode',cwd:root})+line('event_msg',{type:'task_started',turn_id})+
+      line('event_msg',{type:'task_complete',turn_id,error:{codex_error_info:'server_overloaded',message:'Selected model is at capacity. Please try a different model.'}}))
+    const s=inspect(path,id)
+    expect(s.status).toBe('failed')
+    expect(s.error.codex_error_info).toBe('server_overloaded')
+    expect(errorSummary(s)).toContain('Selected model is at capacity')
+  }finally{rmSync(root,{recursive:true,force:true})}
 })
 test('finish, desktop and live questions, local notices, history use readable titles',async()=>{
   const f=fixture()
