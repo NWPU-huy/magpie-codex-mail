@@ -1,6 +1,7 @@
 import {expect,test,afterEach} from 'bun:test'
 import {Mail} from '../lib/engine.mjs'
-import {artifacts,answers,normalize,inspect,cleanText} from '../lib/rollout.mjs'
+import {artifacts,answers,normalize,inspect,cleanText,threadLabel} from '../lib/rollout.mjs'
+import {Database} from 'bun:sqlite'
 import {onRequest} from '../observe.hooks.mjs'
 import {randomUUID} from 'node:crypto'
 import {mkdtempSync,writeFileSync,rmSync,appendFileSync} from 'node:fs'
@@ -14,7 +15,7 @@ function fixture(){
   const f={now,submitted:[],sent:[],answers:[],saved:{enabled:true,replies:true,attachments:true,watch:{},items:[]}}
   const db={save:x=>f.saved=structuredClone(x),load:()=>structuredClone(f.saved)}
   f.s={main:true,thread:randomUUID(),turn:randomUUID(),start:now-5000,end:now,status:'done',final:'已完成 [成果](result.pdf)',questions:[],title:'test'}
-  const api={now:()=>f.now,revision:()=>1,locate:id=>id,inspect:()=>f.s,resume:()=>({mailFollowup:(...args)=>{f.submitted.push(args);return 'queued'}}),
+  const api={now:()=>f.now,revision:()=>1,locate:id=>id,inspect:()=>f.s,threadLabel:()=>f.label||'文档 · 进度通报',resume:()=>({mailFollowup:(...args)=>{f.submitted.push(args);return 'queued'}}),
     request:async p=>{
       if(p.op==='info')return {identity:'test',cursor:[1,0]}
       if(p.op==='send'){f.sent.push(p.job);return {ok:true,attachments:1}}
@@ -25,6 +26,39 @@ function fixture(){
   f.tick=async()=>{await f.mail.tick();await Bun.sleep(2)}
   return f
 }
+test('use the current sidebar name, only the final folder, never raw prompts or IDs',()=>{
+  const home=mkdtempSync(join(tmpdir(),'mail-titles-')),id=randomUUID()
+  const db=new Database(join(home,'state_5.sqlite'),{create:true})
+  try{
+    db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,name TEXT,title TEXT,cwd TEXT)')
+    db.query('INSERT INTO threads VALUES(?,?,?,?)').run(id,'设计小车电路','private first prompt','D:\\实验\\小车')
+    expect(threadLabel(id,undefined,home)).toBe('小车 · 设计小车电路')
+    db.query('UPDATE threads SET name=?').run('更新设计\r\n图纸')
+    expect(threadLabel(id,'D:/实验/新项目/',home)).toBe('新项目 · 更新设计 图纸')
+    db.exec('UPDATE threads SET name=NULL')
+    expect(threadLabel(id,null,home)).toBe('小车 · 未命名聊天')
+    writeFileSync(join(home,'session_index.jsonl'),[
+      {id,thread_name:'旧名称'},{id,thread_name:'电路复查'},{id:randomUUID(),thread_name:'另一任务'}
+    ].map(x=>JSON.stringify(x)).join('\n')+'\n{')
+    expect(threadLabel(id,undefined,home)).toBe('小车 · 电路复查')
+  }finally{db.close();rmSync(home,{recursive:true,force:true})}
+})
+test('finish, desktop and live questions, local notices, history use readable titles',async()=>{
+  const f=fixture()
+  f.mail.watch(f.s.thread);await f.tick()
+  expect(f.sent[0].body).not.toContain(f.s.thread.slice(-8))
+  f.s.turn=randomUUID();f.s.status='active';f.s.questions=[{id:'Q',at:now,qs:normalize(qs)}]
+  f.mail.watch(f.s.thread);f.now+=5000;await f.tick()
+  f.mail.ask({threadId:f.s.thread,turnId:f.s.turn,requestId:1,questions:qs},()=>{})
+  f.mail.localNotice(f.s.thread,f.s.turn,2)
+  f.label='文档 · 修改后的聊天名'
+  await f.tick();await f.tick()
+  expect(f.sent.map(j=>j.kind)).toEqual(['done','desktop','live','notice'])
+  expect(f.sent.map(j=>j.title)).toEqual(['文档 · 进度通报','文档 · 进度通报',f.label,f.label])
+  f.saved.items[0].title='文档 · abcdef12'
+  f.restart()
+  expect(f.mail.s.items[0].title).toBe(f.label)
+})
 test('deduplicates final and replay, accepts only once after restart',async()=>{
   const f=fixture(),{thread}=f.s
   f.mail.watch(thread);await f.tick();f.mail.watch(thread);await f.tick()

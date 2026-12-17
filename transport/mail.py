@@ -64,7 +64,8 @@ def make_message(a,job):
     msg['Reply-To']=a['user']
     msg['Date']=formatdate(localtime=True)
     msg['Message-ID']='<mp.'+token+'@'+a['user'].split('@')[1]+'>'
-    msg['Subject']='[MP-'+token+'] '+category+' · '+job['title'][:54]
+    title=' '.join(job['title'].split())[:170]
+    msg['Subject']='【'+category+'】'+title
     msg['Auto-Submitted']='auto-generated'
     msg['X-Auto-Response-Suppress']='All'
     try: items,skipped=files(job) if kind in ('done','ask') else ([],0)
@@ -84,7 +85,7 @@ def make_message(a,job):
         action='直接回复本邮件。单题可写答案或选项序号，多题请按题号逐行作答。回复会等这一轮结束后作为下一条输入。阻塞弹窗须在桌面操作，本机回答后回信失效。'
     else:
         action='直接回复本邮件，回信内容将作为同一会话的下一条用户输入。'
-    sections=[category+'  /  '+job['title'],job['body'][:6500]]
+    sections=[category+'  /  '+title,job['body'][:6500]]
     if items: sections+=['随信附件（%d）\n'%len(items)+'\n'.join('• '+n for n,_ in items)]
     if skipped: sections+=['另有 %d 个链接因文件类型、位置、大小或修改时间等限制未附上，请到原会话查看。'%skipped]
     sections+=[action]
@@ -151,13 +152,29 @@ def match_headers(msg,a,tokens):
     if len(msg.get_all('From',[]))!=1 or addresses('From')!=[a['to'].lower()] or a['user'].lower() not in addresses('To'):return
     if addresses('Sender') and addresses('Sender')!=[a['to'].lower()]:return
     if str(msg.get('Auto-Submitted','no')).lower()!='no' or msg.get('List-Id') or msg.get('X-Autoreply') or msg.get('X-Autorespond') or str(msg.get('Precedence','')).lower() in ['bulk','list','junk']:return
+    if any(len(msg.get_all(k,[]))>1 for k in ('Subject','In-Reply-To','References')):return
     subject=str(msg.get('Subject',''))
-    if re.search(r'自动回复|自动答复|回复助手|auto.?reply|out of office|delivery status|退信|转发|^fw[d]?\s*:',subject,re.I):return
-    match=TOKEN.findall(subject)
-    if len(match)!=1 or match[0].lower() not in tokens:return
-    token=match[0].lower()
-    ids=re.findall(r'<mp\.([a-f0-9]{32})@',str(msg.get('In-Reply-To','')),re.I)
-    if ids and ids[-1].lower()!=token:return
+    # The name itself may describe an auto-reply or forwarding feature.
+    prefix=re.split(r'【(?:任务完成|等待回复|任务提问|请在本机处理|连接测试)】',subject,1)[0]
+    if re.search(r'自动回复|自动答复|回复助手|auto.?reply|out of office|delivery status|退信|转发|\bfwd?\s*[:：]',prefix,re.I):return
+    legacy=TOKEN.findall(subject)
+    if len(legacy)>1:return
+    # Direct parent takes precedence. Never search earlier ancestors for an
+    # active task or infer the target from a human-readable conversation name.
+    parent=str(msg.get('In-Reply-To','')).strip()
+    refs=str(msg.get('References','')).strip()
+    if parent or refs:
+        ids=re.findall(r'<[^<>\s]+>',parent or refs)
+        if not ids or (parent and len(ids)!=1):return
+        domain=re.escape(a['user'].rsplit('@',1)[1])
+        match=re.fullmatch(r'<mp\.([a-f0-9]{32})@'+domain+r'>',ids[-1],re.I)
+        if not match:return
+        token=match[1].lower()
+        if legacy and legacy[0].lower()!=token:return
+    elif legacy:
+        token=legacy[0].lower()  # Replies to notifications from earlier versions.
+    else:return
+    if token not in tokens:return
     if re.search(r'\b(?:dkim|dmarc|spf)\s*=\s*(?:fail|softfail|permerror)\b',' '.join(str(h) for h in msg.get_all('Authentication-Results',[])),re.I):return
     return token
 
@@ -183,7 +200,7 @@ def poll(a,args):
         ids=sorted(int(x) for x in lines[0].split() if low<int(x)<=high)
         answers=[]
         for uid in ids[:20]:
-            status,parts=m.uid('FETCH',str(uid),'(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO SENDER IN-REPLY-TO AUTO-SUBMITTED PRECEDENCE LIST-ID AUTHENTICATION-RESULTS X-AUTOREPLY X-AUTORESPOND)])')
+            status,parts=m.uid('FETCH',str(uid),'(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM TO SENDER IN-REPLY-TO REFERENCES AUTO-SUBMITTED PRECEDENCE LIST-ID AUTHENTICATION-RESULTS X-AUTOREPLY X-AUTORESPOND)])')
             if status!='OK':raise imaplib.IMAP4.error('Headers')
             head=next((p[1] for p in parts if isinstance(p,tuple)),b'')
             if not head:continue

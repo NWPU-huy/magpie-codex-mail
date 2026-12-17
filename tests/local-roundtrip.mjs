@@ -79,6 +79,7 @@ async function until(condition) {
 }
 try {
   await mail.config()
+  mail.set({desktop:true})
   queue.newTask(folder,'Reply OK.')
   await until(()=>queue.s.jobs[0].thread)
   const initial=queue.s.jobs[0]
@@ -94,21 +95,17 @@ try {
   console.log('Live structured input confirmed and final notification prepared')
   mail.accept(mail.s.items[1],'QQ_MAIL_FOLLOWUP_TEST')
   offset+=20000
-  await until(()=>mail.s.items[1].execution==='busy')
-  assert.equal(count,2)
-  assert.equal(queue.s.jobs[1].text,'QQ_MAIL_FOLLOWUP_TEST')
-  assert.equal(queue.s.jobs[1].state,'queued')
-  console.log('Original app-server owns thread, reply remains queued without a model request')
-  releaseWriter()
-  await Bun.sleep(6000)
-  offset+=40000
+  await until(()=>mail.s.items[1].execution==='submitted')
+  assert.equal(queue.s.jobs[1].state,'submitted')
+  console.log('Reply submitted while original app-server is still open')
   await until(()=>queue.s.jobs[1]?.state==='done')
   assert.equal(mail.s.items[1].execution,'done')
   assert.equal(queue.s.jobs[1].thread,initial.thread)
   assert.notEqual(queue.s.jobs[1].turn,initial.turn)
   assert.equal(count,3)
   assert.equal(followed,true)
-  console.log('PASS | real Codex app-server resumed the same thread with one synthetic QQ reply')
+  assert.equal(snapshot(locate(initial.thread,folder)).userClientId,queue.s.jobs[1].id)
+  console.log('PASS | original Codex app-server consumed one synthetic QQ reply without closing')
 }finally{
   releaseWriter?.()
   store.close();db.close();server.stop(true)

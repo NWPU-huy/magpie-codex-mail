@@ -60,7 +60,7 @@ def imap(account):
             if 'ID' in m.capabilities:
                 stage='identify'
                 imaplib.Commands.setdefault('ID', ('AUTH','SELECTED'))
-                m._simple_command('ID','("name" "MagpieMail" "version" "0.1.1" "vendor" "MagpieMail" "support-email" "' + account['user'] + '")')
+                m._simple_command('ID','("name" "MagpieMail" "version" "0.1.3" "vendor" "MagpieMail" "support-email" "' + account['user'] + '")')
             stage='inbox'
             status,data=m.select('INBOX',readonly=True)
             if status!='OK':

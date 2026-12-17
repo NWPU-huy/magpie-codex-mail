@@ -23,6 +23,39 @@ def incoming(body='收到\n\n-----原始邮件-----\n旧消息',html=False):
 def parse(m):return reply(m.as_bytes(),ACCOUNT,{TOKEN})
 
 class Transport(unittest.TestCase):
+    def test_readable_subject_and_hidden_reply_id(self):
+        title='资料 · 修改邮件自动回复规则'
+        for kind in ('live','notice','ask','desktop','done'):
+            m,_,_=make_message(ACCOUNT,dict(kind=kind,token=TOKEN,title=title,body='结果'))
+            msg=BytesParser(policy=policy.default).parsebytes(m.as_bytes())
+            self.assertIn(title,str(msg['Subject']))
+            self.assertNotIn(TOKEN,str(msg['Subject'])+msg.get_body().get_content())
+        r=incoming()
+        r.replace_header('Subject','回复: '+str(msg['Subject']))
+        r.replace_header('In-Reply-To',str(msg['Message-ID']))
+        self.assertEqual(parse(r)['text'],'收到')
+        del r['In-Reply-To']
+        self.assertIsNone(parse(r))
+        r['References']='<older@example.com> '+str(msg['Message-ID'])
+        self.assertEqual(parse(r)['token'],TOKEN)
+        r['In-Reply-To']='<mp.'+TOKEN+'@other.example.com>'
+        self.assertIsNone(parse(r))
+        del r['In-Reply-To']
+        r.replace_header('References',str(msg['Message-ID'])+' <other@example.com>')
+        self.assertIsNone(parse(r))
+        old=incoming()
+        del old['In-Reply-To']
+        self.assertEqual(parse(old)['token'],TOKEN)
+    def test_identical_titles_resolve_only_the_direct_parent(self):
+        a,b=TOKEN,'a'*32
+        r=incoming()
+        r.replace_header('Subject','回复: 【任务完成】项目 · 相同名称')
+        r.replace_header('In-Reply-To','<mp.'+b+'@example.com>')
+        r['References']='<mp.'+a+'@example.com> <mp.'+b+'@example.com>'
+        self.assertIsNone(parse(r))
+        self.assertEqual(reply(r.as_bytes(),ACCOUNT,{a,b})['token'],b)
+        r.replace_header('Subject','自动回复: 【任务完成】项目 · 相同名称')
+        self.assertIsNone(reply(r.as_bytes(),ACCOUNT,{a,b}))
     def test_real_qq_style(self):
         self.assertEqual(parse(incoming())['text'],'收到')
         self.assertEqual(parse(incoming('选第二项\n发件人：原作者\n原文'))['text'],'选第二项')
