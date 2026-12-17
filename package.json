@@ -1,0 +1,14 @@
+{
+  "name":"magpie-codex-mail",
+  "version":"0.1.1",
+  "description":"Codex 邮件 · 任务简报、成果附件和邮件回复",
+  "type":"module",
+  "main":"plugin.mjs",
+  "magpie":{
+    "hooks":"./observe.hooks.mjs",
+    "page":{"title":"Codex 邮件","file":"page/index.html","icon":"page/icon.svg"},
+    "permissions":[],
+    "options":{"port":3498}
+  },
+  "scripts":{"test":"bun test"}
+}

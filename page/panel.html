@@ -1,0 +1,18 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="instance" content="__INSTANCE__"><title>Codex 邮件</title><link rel="stylesheet" href="panel.css"><script defer src="panel.js"></script></head>
+<body><main>
+<header><div><small>MAGPIE　/　CODEX</small><h1>任务邮件</h1></div><button id="power" disabled>正在连接</button></header>
+<div id="alert" role="status" hidden></div>
+<section class="account">
+<div class="row"><div><span>发件与收信</span><strong id="from">—</strong></div><button id="setup">邮箱设置</button></div>
+<div class="route">↓　SMTP / IMAP　·　TLS</div>
+<div class="row"><div><span>接收与回复</span><strong id="to">—</strong></div><button id="test">发送测试邮件</button></div>
+</section>
+<section class="switches">
+<label><div>附上本轮成果<p>只附上答复中链接的本轮项目文件，最多 8 个、共 12 MB。</p></div><input id="attachments" type="checkbox"></label>
+<label><div>允许回信继续任务<p id="bridge">正在检查续跑插件…</p></div><input id="replies" type="checkbox"></label>
+</section>
+<div class="row"><h2>投递记录</h2><button id="poll">立即检查回信</button></div>
+<div class="row muted"><span id="watch">跟踪中 —</span><span id="time"></span></div>
+<div id="history"></div>
+<footer>回复时保留原主题，把答案写在引用文字上方。每封通知只接受一次有效回复，48 小时后过期。需要权限或敏感信息时，请在本机处理。</footer>
+</main></body></html>

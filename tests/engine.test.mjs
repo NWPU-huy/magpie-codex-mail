@@ -1,0 +1,159 @@
+import {expect,test,afterEach} from 'bun:test'
+import {Mail} from '../lib/engine.mjs'
+import {artifacts,answers,normalize,inspect,cleanText} from '../lib/rollout.mjs'
+import {onRequest} from '../observe.hooks.mjs'
+import {randomUUID} from 'node:crypto'
+import {mkdtempSync,writeFileSync,rmSync,appendFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+const slot=Symbol.for('magpie.codex.mail.v1')
+afterEach(()=>delete globalThis[slot])
+const qs=[{id:'color',question:'选哪种颜色？',options:[{label:'蓝'},{label:'红'}]}]
+const now=Date.now()
+function fixture(){
+  const f={now,submitted:[],sent:[],answers:[],saved:{enabled:true,replies:true,attachments:true,watch:{},items:[]}}
+  const db={save:x=>f.saved=structuredClone(x),load:()=>structuredClone(f.saved)}
+  f.s={main:true,thread:randomUUID(),turn:randomUUID(),start:now-5000,end:now,status:'done',final:'已完成 [成果](result.pdf)',questions:[],title:'test'}
+  const api={now:()=>f.now,revision:()=>1,locate:id=>id,inspect:()=>f.s,resume:()=>({mailFollowup:(...args)=>{f.submitted.push(args);return 'queued'}}),
+    request:async p=>{
+      if(p.op==='info')return {identity:'test',cursor:[1,0]}
+      if(p.op==='send'){f.sent.push(p.job);return {ok:true,attachments:1}}
+      if(p.op==='poll')return {answers:f.answers,cursor:[1,1]}
+    }}
+  f.restart=()=>f.mail=new Mail(db,api)
+  f.restart()
+  f.tick=async()=>{await f.mail.tick();await Bun.sleep(2)}
+  return f
+}
+test('deduplicates final and replay, accepts only once after restart',async()=>{
+  const f=fixture(),{thread}=f.s
+  f.mail.watch(thread);await f.tick();f.mail.watch(thread);await f.tick()
+  expect(f.sent.length).toBe(1);expect(f.sent[0].paths).toEqual(['result.pdf'])
+  f.restart();await f.mail.config()
+  const token=f.mail.s.items[0].token
+  f.answers=[{token,text:'继续'},{token,text:'重复'}]
+  await f.mail.poll();await f.tick();await f.tick()
+  expect(f.submitted.length).toBe(1);expect(f.submitted[0].slice(0,3)).toEqual([thread,f.s.turn,'继续'])
+  expect(JSON.stringify(f.mail.view())).not.toContain(token)
+  expect(JSON.stringify(f.saved)).not.toContain('重复')
+})
+test('never starts a stopped or newer turn and ignores old mail',async()=>{
+  for(const mode of ['failed','stopped','different','expired']){
+    const f=fixture();f.mail.watch(f.s.thread);await f.tick()
+    const j=f.mail.s.items[0]
+    if(mode==='different')f.s.turn=randomUUID()
+    else if(mode==='expired')f.now+=49*3600000
+    else f.s.status=mode
+    f.mail.accept(j,'go');await f.tick()
+    expect(f.submitted).toHaveLength(0);expect(j.state).toBe('expired')
+  }
+})
+test('blocked tool questions require explicit corresponding answers and stop on resolution',async()=>{
+  const f=fixture();await f.mail.config()
+  const a=[],b=[]
+  const p={requestId:1,threadId:f.s.thread,turnId:f.s.turn,questions:qs}
+  expect(f.mail.ask(p,r=>a.push(r))).toBeTrue()
+  expect(f.mail.ask({...p,threadId:randomUUID(),turnId:randomUUID()},r=>b.push(r))).toBeTrue()
+  await f.tick();await f.tick()
+  const [j,k]=f.mail.s.items
+  f.mail.accept(k,'2');f.mail.accept(k,'1')
+  expect(b[0].color.answers).toEqual(['红']);expect(b.length).toBe(1)
+  expect(a).toHaveLength(0)
+  f.mail.resolved(p.threadId,1);f.mail.accept(j,'1');expect(a).toHaveLength(0)
+  expect(f.mail.ask({...p,questions:[{question:'Input code',isSecret:true}]},()=>{})).toBeFalse()
+})
+test('desktop question defers to turn end and expires on manual response',async()=>{
+  for(const closed of [true,false]){
+    const f=fixture()
+    f.s.status='active';f.s.questions=[{id:'Q',at:now,qs}]
+    f.mail.watch(f.s.thread);f.now+=5000;await f.tick()
+    const j=f.mail.s.items[0]
+    expect(j.kind).toBe('desktop');f.mail.accept(j,'选蓝色');await f.tick()
+    expect(f.submitted).toHaveLength(0)
+    f.s.questions[0].closed=closed;f.s.status='done';f.s.end=f.now;await f.tick()
+    expect(f.submitted.length).toBe(closed?0:1)
+  }
+})
+test('main local Codex gateway traffic only, request unchanged',async()=>{
+  const f=fixture();globalThis[slot]=f.mail
+  const ctx={session:f.s.thread,agent:'codex',origin:'local'}
+  for(const x of [{agent:'other'},{origin:'gateway-key'},{origin:'remote'},{kind:'subagent'},{session:'../'}])onRequest({},{...ctx,...x})
+  expect(f.mail.view().watch).toBe(0)
+  expect(onRequest({input:'PRIVATE'},ctx)).toBeUndefined()
+  expect(f.mail.view().watch).toBe(1)
+  expect(JSON.stringify(f.saved)).not.toContain('PRIVATE')
+})
+test('questions parse multi-row answers, sensitive questions and external URLs stay out',()=>{
+  expect(normalize([{title:'请输入验证码'}])).toBeNull()
+  expect(normalize([{question:'Secret',isSecret:true}])).toBeNull()
+  const multi=normalize([...qs,{id:'note',question:'补充？'}])
+  expect(answers(multi,'1. A\n2. 说明').note.answers).toEqual(['说明'])
+  expect(answers(multi,'一行')).toBeNull()
+  expect(artifacts('[文件](</D:/项目/文 件.pdf>) [网址](https://example.org) [图](./a.png)')).toEqual(['/D:/项目/文 件.pdf','./a.png'])
+  expect(cleanText('结果\nAPI_KEY=fake_key')).not.toContain('fake_key')
+})
+test('incremental desktop records handle async acknowledgement and manual answers',()=>{
+  const root=mkdtempSync(join(tmpdir(),'mail-rollout-')),path=join(root,'test.jsonl'),id=randomUUID(),turn_id=randomUUID()
+  const log=(type,payload)=>JSON.stringify({type,timestamp:new Date().toISOString(),payload})+'\n'
+  try{
+    writeFileSync(path,log('session_meta',{id,source:'vscode',cwd:root})+log('event_msg',{type:'task_started',turn_id})+
+      log('response_item',{type:'function_call',name:'request_user_input_async',call_id:'call_1',arguments:JSON.stringify({questions:qs})})+
+      log('response_item',{type:'function_call_output',call_id:'call_1',output:'{"accepted":true}'}))
+    const s=inspect(path,id)
+    expect(s.main).toBeTrue();expect(s.questions[0].closed).toBeFalsy()
+    appendFileSync(path,log('response_item',{type:'message',role:'user',content:[{text:'<send_user_message_question_reply>call_1'}]})+log('event_msg',{type:'task_complete',turn_id,last_agent_message:'完成'}))
+    inspect(path,id,s);expect(s.questions[0].closed).toBeTrue();expect(s.status).toBe('done')
+  }finally{rmSync(root,{recursive:true,force:true})}
+})
+test('test reply never dispatches a task, disabling invalidates outstanding messages',async()=>{
+  const f=fixture();await f.mail.config();f.mail.test();await f.tick();f.mail.accept(f.mail.s.items[0],'reply')
+  expect(f.mail.s.items[0].state).toBe('accepted')
+  f.mail.watch(f.s.thread);await f.tick();f.mail.set({replies:false});f.mail.accept(f.mail.s.items[1],'continue');await f.tick()
+  expect(f.submitted).toHaveLength(0)
+})
+test('a sensitive closing question sends a local-only notice, never the original question',async()=>{
+  const f=fixture()
+  f.s.final='请提供验证码？'
+  f.mail.watch(f.s.thread);await f.tick()
+  expect(f.sent[0].kind).toBe('notice')
+  expect(f.sent[0].body).not.toContain('请提供验证码')
+  expect(f.mail.s.items[0].state).toBe('delivered')
+})
+test('an immediate QQ response to a second notification cannot be lost in a concurrent poll',async()=>{
+  const f=fixture()
+  f.mail.watch(f.s.thread);await f.tick()
+  const first=f.sent[0].token
+  f.s.turn=randomUUID();f.s.thread=randomUUID()
+  f.mail.watch(f.s.thread)
+  let done
+  const tokens=[]
+  f.mail.api.request=async p=>{
+    if(p.op==='send')return new Promise(res=>{done=res})
+    tokens.push(p.tokens)
+    return {answers:[],cursor:[1,2]}
+  }
+  await f.tick();await f.tick()
+  expect(tokens).toHaveLength(0)
+  done({ok:true});await Bun.sleep(5);await f.tick()
+  expect(tokens).toEqual([[first,f.mail.s.items[1].token]])
+})
+test('unanswered rapid desktop questions accept option numbers and wait for a completed turn',async()=>{
+  const f=fixture()
+  f.s.questions=[{id:'Q',at:now,qs:normalize(qs),async:true}]
+  f.mail.watch(f.s.thread);await f.tick()
+  expect(f.sent[0].kind).toBe('desktop')
+  f.mail.accept(f.mail.s.items[0],'2')
+  await f.tick()
+  expect(f.submitted[0][2]).toBe('红')
+  expect(f.submitted[0][5]).toBe(now+48*3600000)
+})
+test('closely spaced turns keep both summaries and restrict replies to the current turn',async()=>{
+  const f=fixture()
+  const first={...f.s}
+  f.s.turn=randomUUID()
+  f.mail.api.inspect=(path,id,prior,previous)=>{previous?.(first);return f.s}
+  f.mail.watch(f.s.thread);await f.tick();await f.tick()
+  expect(f.sent[0].acceptReplies).toBeFalse()
+  expect(f.sent[1].acceptReplies).toBeTrue()
+  expect(f.mail.s.items.map(j=>j.state)).toEqual(['delivered','sent'])
+})
