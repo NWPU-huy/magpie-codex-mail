@@ -13,8 +13,9 @@
 <label><div>直接投递到已打开的会话<p>原轮次完成后，将回信作为用户输入交给占用会话的 Codex 进程。沿用原会话权限。已开始执行的输入无法撤回。</p></div><input id="desktop" type="checkbox" disabled></label>
 <label><div>发送任务报错通知<p>例如模型容量不足、服务错误或任务失败。错误通知只报告情况，不会自动重试，也不接受邮件回复。</p></div><input id="errors" type="checkbox" disabled></label>
 </section>
-<div class="row"><h2>投递记录</h2><button id="poll">立即检查回信</button></div>
+<div class="row"><button id="poll">立即检查回信</button></div>
 <div class="row muted"><span id="watch">跟踪中 —</span><span id="time"></span></div>
-<div id="history"></div>
+<div class="history-head"><h2>投递记录</h2><button id="track" type="button">补登记最近任务</button></div>
+<p id="watchstatus" class="note"></p><div id="history"></div>
 <footer>回复时保留原主题，把答案写在引用文字上方。每封通知只接受一次有效回复，48 小时后过期。需要权限或敏感信息时，请在本机处理。</footer>
 </main></body></html>

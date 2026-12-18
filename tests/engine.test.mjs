@@ -1,6 +1,6 @@
 import {expect,test,afterEach} from 'bun:test'
 import {Mail} from '../lib/engine.mjs'
-import {artifacts,answers,normalize,inspect,cleanText,threadLabel,errorSummary} from '../lib/rollout.mjs'
+import {artifacts,answers,normalize,inspect,cleanText,threadLabel,errorSummary,recentThreads} from '../lib/rollout.mjs'
 import {Database} from 'bun:sqlite'
 import {onRequest} from '../observe.hooks.mjs'
 import {randomUUID} from 'node:crypto'
@@ -43,6 +43,18 @@ test('use the current sidebar name, only the final folder, never raw prompts or 
     expect(threadLabel(id,undefined,home)).toBe('小车 · 电路复查')
   }finally{db.close();rmSync(home,{recursive:true,force:true})}
 })
+test('recent recovery lists only unarchived Codex threads from the last day',()=>{
+  const home=mkdtempSync(join(tmpdir(),'mail-recent-')),db=new Database(join(home,'state_5.sqlite'),{create:true})
+  const ids=[randomUUID(),randomUUID(),randomUUID()]
+  try{
+    db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,name TEXT,cwd TEXT,updated_at_ms INTEGER,archived INTEGER DEFAULT 0)')
+    const q=db.query('INSERT INTO threads VALUES(?,?,?,?,?)')
+    q.run(ids[0],'new','D:/p',now-60000,0)
+    q.run(ids[1],'old','D:/p',now-25*3600000,0)
+    q.run(ids[2],'archived','D:/p',now-30000,1)
+    expect(recentThreads(home,now,24)).toEqual([ids[0]])
+  }finally{db.close();rmSync(home,{recursive:true,force:true})}
+})
 test('failed model capacity creates one non-reply error notification',async()=>{
   const f=fixture()
   f.s.status='failed';f.s.error={codex_error_info:'server_overloaded',message:'Selected model is at capacity. Please try a different model.'}
@@ -57,6 +69,14 @@ test('failed model capacity creates one non-reply error notification',async()=>{
   f.s.turn=randomUUID();f.s.start=now;f.s.end=now;f.s.status='failed';f.s.error={codex_error_info:'server_overloaded',message:'capacity'}
   f.mail.watch(f.s.thread);await f.tick()
   expect(f.sent).toHaveLength(1)
+})
+test('manual abort sends a status notice distinct from a completion summary',async()=>{
+  const f=fixture();f.s.status='stopped';f.s.end=now
+  f.mail.watch(f.s.thread);await f.tick();await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0].kind).toBe('stopped')
+  expect(f.sent[0].acceptReplies).toBeFalse()
+  expect(f.sent[0].body).toContain('没有记录任务完成')
 })
 test('rollout parser preserves a server capacity error for the mail notice',()=>{
   const root=mkdtempSync(join(tmpdir(),'mail-error-rollout-')),path=join(root,'test.jsonl'),id=randomUUID(),turn_id=randomUUID()
@@ -97,6 +117,26 @@ test('deduplicates final and replay, accepts only once after restart',async()=>{
   expect(f.submitted.length).toBe(1);expect(f.submitted[0].slice(0,3)).toEqual([thread,f.s.turn,'继续'])
   expect(JSON.stringify(f.mail.view())).not.toContain(token)
   expect(JSON.stringify(f.saved)).not.toContain('重复')
+})
+test('a completion following a mail reply is watched without a gateway request',async()=>{
+  const f=fixture(),oldTurn=f.s.turn
+  f.mail.watch(f.s.thread)
+  await f.tick();await f.tick()
+  const j=f.mail.s.items.find(x=>x.kind==='done')
+  expect(j.state).toBe('sent')
+  f.mail.accept(j,'继续下一步')
+  await f.tick()
+  expect(f.submitted).toHaveLength(1)
+  expect(f.mail.s.watch[f.s.thread]).toBeDefined()
+  f.now+=5000
+  f.s.turn=randomUUID();f.s.status='done';f.s.start=f.now-6000;f.s.end=f.now
+  f.s.final='新一轮也已完成'
+  await f.tick();await f.tick()
+  const next=f.mail.s.items.find(x=>x.turn===f.s.turn)
+  expect(next?.kind).toBe('done')
+  expect(next?.state).toBe('sent')
+  expect(next?.body).toBeUndefined()
+  expect(oldTurn).not.toBe(f.s.turn)
 })
 test('never starts a stopped or newer turn and ignores old mail',async()=>{
   for(const mode of ['failed','stopped','different','expired']){
@@ -143,6 +183,36 @@ test('main local Codex gateway traffic only, request unchanged',async()=>{
   expect(onRequest({input:'PRIVATE'},ctx)).toBeUndefined()
   expect(f.mail.view().watch).toBe(1)
   expect(JSON.stringify(f.saved)).not.toContain('PRIVATE')
+})
+test('gateway tasks seen before first mailbox setup remain watched and send after setup',async()=>{
+  const f=fixture(),id=f.s.thread
+  let ready=false
+  f.mail.api.revision=()=>ready?1:0
+  f.mail.user=null;f.mail.lastRev=-1
+  const db={load:()=>structuredClone(f.saved),save:x=>f.saved=structuredClone(x)}
+  f.mail=new Mail(db,{...f.mail.api,revision:()=>ready?1:0})
+  globalThis[slot]=f.mail
+  onRequest({}, {agent:'codex',origin:'local',session:id})
+  await f.tick()
+  expect(f.mail.s.watch[id]).toBeDefined()
+  expect(f.mail.user).toBeNull()
+  ready=true
+  await f.tick();await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0].kind).toBe('done')
+  expect(f.mail.s.items[0].state).toBe('sent')
+})
+test('explicit recovery scans only recent unfinished or completed main tasks once',async()=>{
+  const f=fixture(),other=randomUUID(),third=randomUUID()
+  const id=f.s.thread
+  f.mail.api.recentThreads=()=>[id,other,third]
+  const seen=new Map([[id,{...f.s,thread:id}],[other,{...f.s,thread:other,turn:randomUUID(),status:'done',end:f.now,start:f.now-1000}],[third,{...f.s,thread:third,turn:randomUUID(),main:false}]])
+  f.mail.api.inspect=thread=>seen.get(thread)
+  expect(await f.mail.trackRecent()).toBe(2)
+  await f.tick();await f.tick()
+  expect(f.sent.filter(x=>x.kind==='done')).toHaveLength(2)
+  f.mail.api.recentThreads=()=>[other]
+  expect(await f.mail.trackRecent()).toBe(0)
 })
 test('questions parse multi-row answers, sensitive questions and external URLs stay out',()=>{
   expect(normalize([{title:'请输入验证码'}])).toBeNull()

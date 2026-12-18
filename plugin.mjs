@@ -35,6 +35,7 @@ function listen(port){
         case '/setup':settings();break
         case '/test':mail.test();break
         case '/poll':mail.next=0;break
+        case '/track':return Response.json({tracked:await mail.trackRecent(),...mail.view()},{headers})
         default:return new Response(null,{status:404,headers})
       }
       return Response.json(mail.view(),{headers})

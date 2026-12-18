@@ -51,6 +51,10 @@ class Transport(unittest.TestCase):
         self.assertEqual((count,skipped),(0,0))
         self.assertIn('任务报错',str(m['Subject']))
         self.assertIn('不会自动重试',m.get_body().get_content())
+    def test_stopped_message_is_notification_only(self):
+        m,_,_=make_message(ACCOUNT,dict(kind='stopped',token='a'*32,title='root · 会话名',body='本轮已停止。',acceptReplies=False))
+        self.assertIn('任务已中止',str(m['Subject']))
+        self.assertNotIn('直接回复本邮件',m.get_body().get_content())
     def test_identical_titles_resolve_only_the_direct_parent(self):
         a,b=TOKEN,'a'*32
         r=incoming()
