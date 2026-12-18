@@ -1,10 +1,10 @@
 import {expect,test,afterEach} from 'bun:test'
 import {Mail} from '../lib/engine.mjs'
-import {artifacts,answers,normalize,inspect,cleanText,threadLabel,errorSummary,recentThreads} from '../lib/rollout.mjs'
+import {artifacts,answers,normalize,inspect,cleanText,threadLabel,errorSummary,recentThreads,locate} from '../lib/rollout.mjs'
 import {Database} from 'bun:sqlite'
 import {onRequest} from '../observe.hooks.mjs'
 import {randomUUID} from 'node:crypto'
-import {mkdtempSync,writeFileSync,rmSync,appendFileSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync,appendFileSync,realpathSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 const slot=Symbol.for('magpie.codex.mail.v1')
@@ -54,6 +54,29 @@ test('recent recovery lists only unarchived Codex threads from the last day',()=
     q.run(ids[2],'archived','D:/p',now-30000,1)
     expect(recentThreads(home,now,24)).toEqual([ids[0]])
   }finally{db.close();rmSync(home,{recursive:true,force:true})}
+})
+test('locates the current rotated rollout and resets cached state when files change',()=>{
+  const root=mkdtempSync(join(tmpdir(),'mail-rotated-')),id=randomUUID(),oldTurn=randomUUID(),newTurn=randomUUID()
+  const folder=join(root,'sessions','2026','12','18');mkdirSync(folder,{recursive:true})
+  const old=join(folder,'rollout-2026-12-18T00-00-00-'+id+'.jsonl')
+  const next=join(folder,'rollout-2026-12-18T01-00-00-'+id+'_'+randomUUID()+'.jsonl')
+  const event=(type,payload)=>JSON.stringify({type,timestamp:new Date().toISOString(),payload})+'\n'
+  const session=event('session_meta',{id,source:'vscode',cwd:root})
+  const db=new Database(join(root,'state_5.sqlite'),{create:true})
+  try{
+    db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,archived INTEGER)')
+    db.query('INSERT INTO threads VALUES(?,?,?)').run(id,old,0)
+    writeFileSync(old,session+event('event_msg',{type:'task_started',turn_id:oldTurn})+event('event_msg',{type:'turn_aborted',turn_id:oldTurn}))
+    writeFileSync(next,session+event('event_msg',{type:'task_started',turn_id:newTurn})+event('event_msg',{type:'task_complete',turn_id:newTurn,last_agent_message:'自然结束'}))
+    const previous=inspect(locate(id,root),id)
+    expect(previous.status).toBe('stopped')
+    db.query('UPDATE threads SET rollout_path=?').run(next)
+    expect(locate(id,root)).toBe(realpathSync.native(next))
+    const current=inspect(locate(id,root),id,previous)
+    expect(current.status).toBe('done');expect(current.turn).toBe(newTurn);expect(current.final).toBe('自然结束')
+    db.query('UPDATE threads SET archived=1').run()
+    expect(locate(id,root)).toBeUndefined()
+  }finally{db.close();rmSync(root,{recursive:true,force:true})}
 })
 test('failed model capacity creates one non-reply error notification',async()=>{
   const f=fixture()

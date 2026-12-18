@@ -1,4 +1,4 @@
-# Codex 邮件 0.1.5
+# Codex 邮件 0.1.6
 
 这个 Magpie 插件把本机 Codex 主任务的提问和每轮结果发到指定邮箱。它和 [Codex 续跑 0.1.4](https://github.com/NWPU-huy/magpie-codex-resume) 配合，可以把回复交回原会话。电脑需保持唤醒，Magpie 网关和插件宿主需持续运行，面板可以关掉。
 
@@ -51,7 +51,7 @@
 
 ## 安装与测试
 
-本机验证环境为 Windows、Python 3.12（含 tkinter）、Magpie 0.1.6632、内置 Bun 1.4.5、Codex CLI 0.179.0-alpha.5.1。邮件插件版本 0.1.5。使用 Python 标准库，不需要 pip 安装依赖。依赖本机 Codex 会话记录和 App Server 版本。升级后请核对面板状态。
+本机验证环境为 Windows、Python 3.12（含 tkinter）、Magpie 0.1.6632、内置 Bun 1.4.5、Codex CLI 0.179.0-alpha.5.1。邮件插件版本 0.1.6。使用 Python 标准库，不需要 pip 安装依赖。依赖本机 Codex 会话记录和 App Server 版本。升级后请核对面板状态。
 
 已安装的机器无需重装。新机器先完成 Codex 到 Magpie 的路由设置，并单独设置和验证个人邮箱。在长期保留的同一父目录中获取两个插件。如果已经解压套件，请跳过两条 git clone 命令。更新时先等插件启动的后台任务结束，避免宿主重载中断任务。
 
