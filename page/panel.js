@@ -6,7 +6,7 @@ const states={out:'待发送',sending:'发送中',sent:'已发送',deferred:'等
 const execution={queued:'回信已排队',busy:'等会话释放',starting:'核对会话',submitted:'待桌面确认',watch:'桌面执行中',running:'已启动',waiting:'等待额度',stopping:'正在停止',review:'续跑需检查',skipped:'已跳过',cancelled:'已取消',done:'续跑完成'}
 const time=n=>new Date(n).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 const el=(tag,text,css='')=>{const n=document.createElement(tag);n.textContent=text;n.className=css;return n}
-let s,busy=false,notice='',until=0
+let s,busy=false,notice='',until=0,recoveries=[]
 function message(t){$('alert').hidden=!t;$('alert').textContent=t}
 function render(x){
   s=x
@@ -37,6 +37,14 @@ function render(x){
   })
   if(!entries.length){const empty=el('div','任务结束或出现提问时，投递记录会显示在这里。');empty.id='blank';entries.push(empty)}
   $('history').replaceChildren(...entries)
+  $('recoveries').replaceChildren(...recoveries.map(j=>{
+    const row=el('article','','entry'),body=el('div','')
+    body.append(el('time',time(j.ended)+' · 可补发完成简报'),el('div',j.title,'title'))
+    const button=el('button','补发简报')
+    button.onclick=()=>api('recover',{thread:j.thread,turn:j.turn})
+    row.append(body,button)
+    return row
+  }))
 }
 async function api(action='status',data={}){
   if(busy)return
@@ -48,6 +56,12 @@ async function api(action='status',data={}){
     if(!r.ok)throw Error(x.error)
     if(action==='poll'){notice='已安排检查，稍后自动更新。';until=Date.now()+4000}
     if(action==='track'){notice='已补登记 '+x.tracked+' 个最近会话，任务完成或中止后会投递邮件。';until=Date.now()+6000}
+    if(action==='recoveries'){recoveries=x.recoveries||[];notice='找到 '+recoveries.length+' 个最近自然完成且尚无邮件记录的轮次。逐条选择补发。';until=Date.now()+6000}
+    if(action==='recover'){
+      recoveries=recoveries.filter(j=>j.thread!==data.thread||j.turn!==data.turn)
+      const labels={queued:'已加入邮件发送队列',existing:'该轮已有简报记录',stale:'该轮已变化或超出 24 小时范围',missing:'没有找到当前会话记录',local:'该轮需要在本机处理'}
+      notice=labels[x.result]||'无法为该轮补发简报';until=Date.now()+6000
+    }
     render(x)
   }catch(e){message(e.message);notice=e.message;until=Date.now()+7000}
   finally{busy=false}
@@ -56,7 +70,7 @@ $('power').onclick=()=>api('settings',{enabled:!s.enabled})
 $('setup').onclick=()=>api('setup')
 $('poll').onclick=()=>api('poll')
 $('test').onclick=()=>api('test')
-$('track').onclick=()=>api('track')
+$('track').onclick=()=>api('recoveries')
 for(const k of ['attachments','replies','desktop','errors'])$(k).onchange=()=>api('settings',{[k]:$(k).checked})
 api()
 setInterval(()=>{if(!document.hidden)api()},4000)

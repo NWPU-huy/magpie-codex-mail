@@ -237,6 +237,45 @@ test('explicit recovery scans only recent unfinished or completed main tasks onc
   f.mail.api.recentThreads=()=>[other]
   expect(await f.mail.trackRecent()).toBe(0)
 })
+test('recovery finds a natural completion before the latest active turn in a rotated rollout',async()=>{
+  const f=fixture(),root=mkdtempSync(join(tmpdir(),'mail-recover-rollout-')),id=f.s.thread
+  const file=join(root,'rollout.jsonl'),priorTurn=randomUUID(),currentTurn=randomUUID()
+  const line=(type,payload)=>JSON.stringify({type,timestamp:new Date(f.now-5000).toISOString(),payload})+'\n'
+  try{
+    writeFileSync(file,line('session_meta',{id,source:'vscode',cwd:root})+
+      line('event_msg',{type:'task_started',turn_id:priorTurn})+
+      JSON.stringify({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{text:'前一项已自然完成'}]}})+'\n'+
+      line('event_msg',{type:'task_complete',turn_id:priorTurn,last_agent_message:'前一项已自然完成'})+
+      line('event_msg',{type:'task_started',turn_id:currentTurn}))
+    f.mail.api.recentThreads=()=>[id]
+    f.mail.api.locate=()=>file
+    f.mail.api.inspect=inspect
+    expect(await f.mail.trackRecent()).toBe(1)
+    expect(f.mail.s.watch[id].since).toBe(f.now-24*3600000)
+    await f.tick();await f.tick();await f.tick()
+    const notification=f.mail.s.items.find(x=>x.turn===priorTurn && x.kind==='done')
+    expect(notification).toBeDefined()
+    expect(notification.obsolete).toBe(true)
+    expect(notification.state).toBe('delivered')
+    expect(f.sent.find(x=>x.kind==='done')?.body).toContain('前一项已自然完成')
+    expect(f.mail.s.watch[id]).toBeDefined()
+    expect(f.sent.filter(x=>x.turn===priorTurn)).toHaveLength(1)
+  }finally{rmSync(root,{recursive:true,force:true})}
+})
+test('a natural completion candidate can be recovered once while a later turn is active',async()=>{
+  const f=fixture(),completed=randomUUID();f.s.status='active'
+  f.mail.api.recentThreads=()=>[f.s.thread]
+  f.mail.api.inspect=(_path,thread,_prior,onPrevious)=>{onPrevious({...f.s,thread,turn:completed,status:'done',start:f.now-6000,end:f.now-1000,final:'先前的任务自然完成'});return {...f.s,thread}}
+  const candidates=await f.mail.recoveryCandidates()
+  expect(candidates.map(x=>x.turn)).toEqual([completed])
+  expect(await f.mail.recoverCompletion(f.s.thread,completed)).toBe('queued')
+  expect(await f.mail.recoverCompletion(f.s.thread,completed)).toBe('existing')
+  await f.tick();await f.tick()
+  const sent=f.sent.filter(x=>x.kind==='done')
+  expect(sent).toHaveLength(1)
+  expect(sent[0].body).toContain('先前的任务自然完成')
+  expect(f.mail.s.watch[f.s.thread]).toBeDefined()
+})
 test('questions parse multi-row answers, sensitive questions and external URLs stay out',()=>{
   expect(normalize([{title:'请输入验证码'}])).toBeNull()
   expect(normalize([{question:'Secret',isSecret:true}])).toBeNull()
