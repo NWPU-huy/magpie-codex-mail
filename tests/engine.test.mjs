@@ -26,6 +26,69 @@ function fixture(){
   f.tick=async()=>{await f.mail.tick();await Bun.sleep(2)}
   return f
 }
+test('attachment preferences are opt-in, validated and passed to the mail worker',async()=>{
+  const f=fixture()
+  expect(f.mail.view()).toMatchObject({attachmentMiB:12,splitAttachments:false})
+  f.mail.set({attachmentMiB:20,splitAttachments:true})
+  f.mail.set({attachmentMiB:99,splitAttachments:'false'})
+  f.restart()
+  expect(f.mail.view()).toMatchObject({attachmentMiB:20,splitAttachments:true})
+  f.mail.watch(f.s.thread);await f.tick()
+  expect(f.sent[0]).toMatchObject({attachmentMiB:20,splitAttachments:true,paths:['result.pdf']})
+  f.mail.set({attachments:false})
+  f.s.turn=randomUUID()
+  f.mail.watch(f.s.thread);await f.tick()
+  expect(f.sent[1]).toMatchObject({splitAttachments:false,paths:[]})
+})
+test('reply during upload runs once and a later part error survives the reply and restart',async()=>{
+  const f=fixture(),request=f.mail.api.request
+  f.mail.set({splitAttachments:true})
+  let finish,sends=0
+  const ack={ok:true,attachments:0,partsSent:0,partsTotal:3,packed:1}
+  f.mail.api.request=async(p,progress)=>{
+    if(p.op!=='send')return request(p)
+    sends++
+    f.answers=[{token:p.job.token,text:'继续'}]
+    progress(ack)
+    return new Promise(resolve=>{finish=resolve})
+  }
+  f.mail.watch(f.s.thread);await f.tick();await f.tick();await f.tick()
+  expect(f.submitted).toHaveLength(1)
+  expect(f.mail.view().items[0]).toMatchObject({state:'accepted',partsSent:0,partsTotal:3})
+  finish({...ack,partsSent:1,partError:'发送中断'})
+  await Bun.sleep(5);await f.tick()
+  f.restart();await f.tick()
+  expect(f.mail.view().items[0]).toMatchObject({state:'accepted',partsSent:1,partsTotal:3,partError:'发送中断'})
+  expect(f.submitted).toHaveLength(1)
+  expect(sends).toBe(1)
+})
+test('disabling split transfers cancels the worker without invalidating a confirmed summary',async()=>{
+  const f=fixture(),request=f.mail.api.request
+  f.mail.set({splitAttachments:true})
+  let stopped=false
+  f.mail.api.request=async(p,progress,signal)=>{
+    if(p.op!=='send')return request(p)
+    const ack={ok:true,attachments:0,partsSent:1,partsTotal:2,packed:1}
+    progress(ack)
+    return new Promise(resolve=>signal.addEventListener('abort',()=>{
+      stopped=true
+      resolve({...ack,partError:'发送中断'})
+    }))
+  }
+  f.mail.watch(f.s.thread);await f.tick()
+  f.mail.set({splitAttachments:false});await f.tick()
+  expect(stopped).toBeTrue()
+  expect(f.mail.view().items[0]).toMatchObject({state:'sent',partsSent:1,partError:'发送中断'})
+  expect(f.mail.s.items[0].token).toBeTruthy()
+})
+test('a restart between parts preserves the summary without resending the archive',async()=>{
+  const f=fixture()
+  f.mail.watch(f.s.thread);await f.tick()
+  Object.assign(f.saved.items[0],{partsTotal:3,partsSent:2,packed:1})
+  f.restart();await f.tick()
+  expect(f.mail.view().items[0].partError).toContain('未确认')
+  expect(f.sent).toHaveLength(1)
+})
 test('desktop delivery defaults on for settings without a desktop preference and requires enabled replies',async()=>{
   const f=fixture()
   expect(f.mail.view().desktop).toBeTrue()

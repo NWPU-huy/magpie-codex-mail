@@ -1,6 +1,8 @@
 """Single-operation mail transport. Only JSON passes over the local stdio pipes."""
 import sys, re, json, mimetypes, ssl, imaplib, smtplib, os
 from collections import Counter
+from contextlib import ExitStack
+import mmap, secrets, shutil, tempfile, time, zipfile, zlib
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email import policy
@@ -13,8 +15,13 @@ from account import load, location, imap, smtp, cursor
 TOKEN = re.compile(r'\bMP-([a-f0-9]{32})\b',re.I)
 SAFE_EXT=set('pdf docx xlsx pptx doc xls ppt odt ods odp csv tsv md txt rst png jpg jpeg gif webp bmp svg mp3 wav m4a mp4 mov webm zip 7z tar gz py js mjs ts jsx tsx css html c cpp h ino java rs go v sv vhd mat ipynb'.split())
 PRIVATE=re.compile(r'(?:^|[/\\_. -])(?:auth|private|secrets?|credentials?|session|login|passwords?|tokens?|cookies?|id_rsa|passwd|config|backups?|授权码|密钥|密码|账号|凭据)(?:$|[/\\_. -])',re.I)
-MAX_BYTES=12*1024*1024
+MIB=1024*1024
+MAX_BYTES=12*MIB  # Default for installations that have not opted in.
+LIMITS=(8,12,16,20,24,28,32)
+MAX_BATCH=768*MIB
+MAX_VOLUMES=40
 MAX_MESSAGE=400000
+SENSITIVE=re.compile(rb'-----BEGIN [\w ]*PRIVATE KEY-----|\bsk-[\w-]{20,}|(?:password|api_key|access_token)\s*[:=]\s*["\x27]?[^\s"\x27]{8,}',re.I)
 
 class SkipAttachment(Exception):
     """Only static, path-free labels may appear in the delivery report."""
@@ -22,9 +29,102 @@ class SkipAttachment(Exception):
 def skip_summary(reasons):
     return '；'.join(f'{reason} × {count}' for reason,count in reasons.items())
 
-def files(job,reasons=None):
+def attachment_limit(job,client=None):
+    size=job.get('attachmentMiB')
+    limit=size*MIB if type(size) is int and size in LIMITS else MAX_BYTES
+    # SMTP SIZE covers the complete wire message. Base64 wraps 57 bytes in
+    # 76 characters plus CRLF. Leave room for body, MIME boundaries and headers.
+    features=getattr(client,'esmtp_features',None)
+    advertised=str(features.get('size','')).strip() if isinstance(features,dict) else ''
+    if re.fullmatch(r'[0-9]{1,20}',advertised) and int(advertised):
+        limit=min(limit,max(0,(int(advertised)-128*1024)//78*57))
+    return limit
+
+class Volumes:
+    """Private temporary files; never reopen a path after approving its bytes."""
+    def __init__(self,stack,limit):
+        self.stack=stack
+        self.limit=limit
+        self.sources=[]
+        self.scanned=0
+        self.count=0
+        self.base='Magpie-'+secrets.token_hex(6)+'.zip'
+
+    def add(self,name,f,stat):
+        if self.scanned+stat.st_size>MAX_BATCH:raise SkipAttachment('分卷扫描总量会超过 768 MiB')
+        self.scanned+=stat.st_size
+        with ExitStack() as snapshot:
+            tmp=snapshot.enter_context(tempfile.TemporaryFile())
+            remaining=stat.st_size
+            while remaining:
+                chunk=f.read(min(remaining,MIB))
+                if not chunk:raise SkipAttachment('读取期间文件有改动')
+                tmp.write(chunk)
+                remaining-=len(chunk)
+            check=os.fstat(f.fileno())
+            if check.st_size!=stat.st_size or check.st_mtime_ns!=stat.st_mtime_ns or check.st_nlink!=1:
+                raise SkipAttachment('读取期间文件有改动')
+            tmp.seek(0)
+            if stat.st_size:
+                with mmap.mmap(tmp.fileno(),0,access=mmap.ACCESS_READ) as data:
+                    if SENSITIVE.search(data):raise SkipAttachment('疑似含敏感信息')
+            self.stack.enter_context(snapshot.pop_all())
+        self.sources.append((name,tmp))
+
+    def prepare(self,reasons):
+        if not self.sources:return
+        try:
+            self.archive=self.stack.enter_context(tempfile.TemporaryFile())
+            names=set()
+            with zipfile.ZipFile(self.archive,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1) as z:
+                for name,tmp in self.sources:
+                    unique=name
+                    i=1
+                    while unique.casefold() in names:
+                        i+=1
+                        unique=f'{Path(name).stem} ({i}){Path(name).suffix}'
+                    names.add(unique.casefold())
+                    with z.open(unique,'w') as entry:shutil.copyfileobj(tmp,entry,MIB)
+                    tmp.close()
+            self.length=self.archive.tell()
+            count=(self.length+self.limit-1)//self.limit
+            if count>MAX_VOLUMES:
+                reasons['压缩后超过 40 卷，整组未发送']+=len(self.sources)
+                return
+            self.archive.seek(0)
+            self.count=count
+        except (OSError,ValueError,RuntimeError,zipfile.LargeZipFile,zlib.error):
+            reasons['临时空间不足或压缩失败']+=len(self.sources)
+
+    def instructions(self):
+        if self.count==1:return '另发 1 封压缩包邮件，下载 '+self.base+' 后解压。'
+        return (f'另发 {self.count} 封分卷邮件。把 {self.base}.001 到 .{self.count:03d} 全部保存到同一文件夹，'
+                '不要改名。用 7-Zip 打开 .001 解压，或按编号依次合并为 ZIP 后解压。')
+
+    def message(self,a,job,index):
+        name=self.base if self.count==1 else f'{self.base}.{index:03d}'
+        expected=min(self.limit,self.length-(index-1)*self.limit)
+        data=self.archive.read(expected)
+        if len(data)!=expected:raise OSError('incomplete volume')
+        msg=EmailMessage(policy=policy.SMTP)
+        msg['From']=a['user']
+        msg['To']=a['to']
+        msg['Date']=formatdate(localtime=True)
+        # No original reply id or references: a reply to a part cannot run a task.
+        msg['Message-ID']=f"<volume.{self.base}.{index}@{a['user'].split('@')[1]}>"
+        msg['Auto-Submitted']='auto-generated'
+        msg['X-Auto-Response-Suppress']='All'
+        title=TOKEN.sub('', ' '.join(job['title'].split()))[:110]
+        msg['Subject']=f'【成果分卷 {index}/{self.count}】{title} · {self.base}'
+        msg.set_content(f'第 {index}/{self.count} 封：{name}\n\n'+self.instructions().replace('另发','共')+
+                        '\n\n这封邮件只传送文件，回复此邮件不会继续任务。',charset='utf-8',cte='base64')
+        msg.add_attachment(data,maintype='application',subtype='zip' if self.count==1 else 'octet-stream',filename=name)
+        return msg
+
+def files(job,reasons=None,*,limit=None,volumes=None):
     if not job.get('paths'): return [],0
     if reasons is None:reasons=Counter()
+    if limit is None:limit=attachment_limit(job)
     try:
         root=Path(job['cwd']).resolve(strict=True)
         if not root.is_dir():raise OSError()
@@ -57,17 +157,22 @@ def files(job,reasons=None):
             if not p.is_file() or p.suffix.lower().lstrip('.') not in SAFE_EXT:raise SkipAttachment('不支持的文件类型')
             if p in seen:continue
             seen.add(p)
-            if len(chosen)>=8:raise SkipAttachment('已达 8 个附件上限')
+            if len(chosen)+(len(volumes.sources) if volumes else 0)>=8:raise SkipAttachment('已达 8 个附件上限')
             with p.open('rb') as f:
                 stat=os.fstat(f.fileno())
                 if stat.st_nlink!=1:raise SkipAttachment('硬链接')
-                if stat.st_size>MAX_BYTES:raise SkipAttachment('单个文件超过 12 MiB')
                 if stat.st_mtime*1000 < job['start']-2000:raise SkipAttachment('本轮开始前的旧文件')
                 if stat.st_mtime*1000 > job['end']+2000:raise SkipAttachment('本轮结束后有改动')
-                if total+stat.st_size>MAX_BYTES:raise SkipAttachment('附件合计会超过 12 MiB')
-                data=f.read(MAX_BYTES-total+1)
+                if not limit:raise SkipAttachment('服务器声明的单封上限过低')
+                if total+stat.st_size>limit:
+                    if volumes is not None:
+                        volumes.add(p.name,f,stat)
+                        continue
+                    what='单个文件超过' if stat.st_size>limit else '附件合计会超过'
+                    raise SkipAttachment(f'{what} {limit/MIB:g} MiB')
+                data=f.read(limit-total+1)
                 if len(data)!=stat.st_size or os.fstat(f.fileno()).st_mtime_ns!=stat.st_mtime_ns:raise SkipAttachment('读取期间文件有改动')
-            if re.search(rb'-----BEGIN [\w ]*PRIVATE KEY-----|\bsk-[\w-]{20,}|(?:password|api_key|access_token)\s*[:=]\s*["\x27]?[^\s"\x27]{8,}',data,re.I):
+            if SENSITIVE.search(data):
                 raise SkipAttachment('疑似含敏感信息')
             total+=len(data)
             chosen.append((p.name,data))
@@ -79,7 +184,7 @@ def files(job,reasons=None):
         skipped+=1
     return chosen, skipped
 
-def make_message(a,job,reasons=None):
+def make_message(a,job,reasons=None,*,limit=None,volumes=None):
     token=job['token']
     if not re.fullmatch('[a-f0-9]{32}',token): raise ValueError()
     kind=job['kind']
@@ -95,7 +200,10 @@ def make_message(a,job,reasons=None):
     msg['Auto-Submitted']='auto-generated'
     msg['X-Auto-Response-Suppress']='All'
     if reasons is None:reasons=Counter()
-    items,skipped=files(job,reasons) if kind in ('done','ask') else ([],0)
+    items,skipped=files(job,reasons,limit=limit,volumes=volumes) if kind in ('done','ask') else ([],0)
+    if volumes is not None:
+        volumes.prepare(reasons)
+        skipped=sum(reasons.values())
     if kind=='test': items=[('Magpie-mail-test.txt','邮件附件测试成功。\n此文件仅含示例文字，没有任何任务内容。\n'.encode())]
     if job.get('obsolete'):
         action='会话已有新一轮，请到最新一轮继续。'
@@ -115,6 +223,9 @@ def make_message(a,job,reasons=None):
         action='直接回复本邮件，回信内容将作为同一会话的下一条用户输入。'
     sections=[category+'  /  '+title,job['body'][:6500]]
     if items: sections+=['随信附件（%d）\n'%len(items)+'\n'.join('• '+n for n,_ in items)]
+    if volumes and volumes.count:
+        sections+=['另行压缩的成果\n'+'\n'.join('• '+n for n,_ in volumes.sources)+'\n'+volumes.instructions()+
+                   '\n分卷邮件不接受回复。若未收齐，请在本机邮件面板查看投递记录。']
     if skipped: sections+=['未附上 %d 项：%s。请到原会话查看。'%(skipped,skip_summary(reasons))]
     sections+=[action]
     if kind!='notice' and job.get('acceptReplies',True):
@@ -127,23 +238,50 @@ def make_message(a,job,reasons=None):
         msg.add_attachment(data,maintype=major,subtype=minor,filename=name)
     return msg,len(items),skipped
 
-def deliver(a,job):
+def deliver(a,job,progress=None):
     reasons=Counter()
-    msg,n,skipped=make_message(a,job,reasons)
-    accepted=False
+    result=None
     sending=False
     try:
-        with smtp(a) as client:
+        with ExitStack() as stack:
+            client=stack.enter_context(smtp(a))
+            limit=attachment_limit(job,client)
+            volumes=Volumes(stack,limit) if job.get('splitAttachments') is True else None
+            started=time.monotonic()
+            msg,n,skipped=make_message(a,job,reasons,limit=limit,volumes=volumes)
+            total=volumes.count if volumes else 0
+            # Scanning a large archive may outlast the server's idle timeout.
+            # Only reconnect before the first envelope has been submitted.
+            if time.monotonic()-started>10:
+                try:
+                    if client.noop()[0]==421:raise smtplib.SMTPServerDisconnected()
+                except OSError:
+                    client=stack.enter_context(smtp(a))
+                    if attachment_limit(job,client)<limit:raise OSError('SMTP size changed')
+            if (n or total) and getattr(client,'sock',None):client.sock.settimeout(180)
             sending=True
             client.send_message(msg)
-            accepted=True
-    except (smtplib.SMTPDataError,smtplib.SMTPRecipientsRefused,smtplib.SMTPSenderRefused) as exc:
-        return {'error':'smtp_rejected','code':getattr(exc,'smtp_code',0)}
-    except Exception:
-        if not accepted:
+            result={'ok':True,'attachments':n,'skipped':skipped,'skipSummary':skip_summary(reasons)}
+            del msg
+            if total:
+                result.update(partsSent=0,partsTotal=total,packed=len(volumes.sources))
+                if progress:progress(result.copy())
+                for index in range(1,total+1):
+                    time.sleep(1)
+                    client.send_message(volumes.message(a,job,index))
+                    result['partsSent']=index
+                    if progress:progress(result.copy())
+    except Exception as exc:
+        rejected=isinstance(exc,(smtplib.SMTPDataError,smtplib.SMTPRecipientsRefused,smtplib.SMTPSenderRefused))
+        if result is None:
+            if rejected:return {'error':'smtp_rejected','code':getattr(exc,'smtp_code',0)}
             if sending:return {'error':'uncertain'}
             raise
-    return {'ok':True,'attachments':n,'skipped':skipped,'skipSummary':skip_summary(reasons)}
+        # Never retry the summary after a positive SMTP acknowledgement, even
+        # if a later DATA command, the progress pipe or QUIT fails.
+        if result.get('partsSent',0)<result.get('partsTotal',0):
+            result['partError']='服务器拒收分卷，已停止发送' if rejected else '分卷发送中断，最后一卷状态未确认'
+    return result
 
 class Extract(HTMLParser):
     blocks=('p','div','li','tr')
@@ -264,12 +402,16 @@ def poll(a,args):
             if item:answers.append(item)
         return {'cursor':[validity,ids[19] if len(ids)>20 else high],'answers':answers}
 
+def report(progress):
+    sys.stdout.buffer.write(json.dumps({'progress':progress},ensure_ascii=True).encode()+b'\n')
+    sys.stdout.buffer.flush()
+
 def main(args):
     if not location().exists():return {'error':'setup'}
     a=load()
     if args['op']=='info':return {key:a[key] for key in ('user','to','identity','cursor')}
     if args.get('identity')!=a['identity']:return {'error':'changed'}
-    if args['op']=='send':return deliver(a,args['job'])
+    if args['op']=='send':return deliver(a,args['job'],report if args.get('progress') else None)
     if args['op']=='poll':return poll(a,args)
     raise ValueError()
 

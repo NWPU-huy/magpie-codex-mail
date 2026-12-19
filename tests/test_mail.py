@@ -1,4 +1,4 @@
-import os,sys,unittest,tempfile,time
+import io,os,smtplib,sys,unittest,tempfile,time,zipfile
 from pathlib import Path
 from email.message import EmailMessage
 from email import policy
@@ -7,7 +7,7 @@ from unittest.mock import patch
 from contextlib import contextmanager
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'transport'))
 from account import cursor,dpapi
-from mail import reply,files,make_message,clean,poll,deliver,MAX_BYTES
+from mail import reply,files,make_message,clean,poll,deliver,attachment_limit,MAX_BYTES,MIB
 ACCOUNT={'user':'sender@example.com','to':'receiver@example.com','cursor':[1,0]}
 TOKEN='f1a9'*8
 
@@ -21,6 +21,125 @@ def incoming(body='收到\n\n-----原始邮件-----\n旧消息',html=False):
     return m
 
 def parse(m):return reply(m.as_bytes(),ACCOUNT,{TOKEN})
+
+class SplitMail(unittest.TestCase):
+    def setUp(self):
+        self.root=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.client=self.enterContext(patch('mail.smtp')).return_value.__enter__.return_value
+        self.enterContext(patch('mail.time.sleep'))
+        self.enterContext(patch('mail.MAX_BYTES',1024))
+        self.job=dict(kind='done',token=TOKEN,title='项目',body='已完成',paths=[],cwd=str(self.root),
+                      start=time.time()*1000-10000,end=time.time()*1000+10000,splitAttachments=True)
+    def add(self,name,data):
+        p=self.root/name
+        p.parent.mkdir(exist_ok=True)
+        p.write_bytes(data)
+        self.job['paths'].append(name)
+        return p
+    def messages(self):
+        return [BytesParser(policy=policy.default).parsebytes(call.args[0].as_bytes())
+                for call in self.client.send_message.call_args_list]
+    def test_mixed_batch_roundtrip_and_only_summary_accepts_replies(self):
+        first,second=os.urandom(2400),os.urandom(1300)
+        self.add('概要.md',b'hello')
+        self.add('a/报告.pdf',first)
+        self.add('b/报告.pdf',second)
+        updates=[]
+        result=deliver(ACCOUNT,self.job,updates.append)
+        summary,*parts=self.messages()
+        self.assertEqual((result['attachments'],result['packed'],result['skipped']),(1,2,0))
+        self.assertEqual(result['partsTotal'],len(parts))
+        self.assertEqual([r['partsSent'] for r in updates],list(range(len(parts)+1)))
+        self.assertEqual(next(summary.iter_attachments()).get_filename(),'概要.md')
+        self.assertIn('7-Zip',summary.get_body().get_content())
+        self.assertEqual(len(set(str(m['Message-ID']) for m in [summary,*parts])),len(parts)+1)
+        raw=[]
+        for i,m in enumerate(parts,1):
+            self.assertNotIn(TOKEN,str(m))
+            self.assertIn(f'{i}/{len(parts)}',str(m['Subject']))
+            part,=m.iter_attachments()
+            self.assertTrue(part.get_filename().endswith(f'.zip.{i:03d}'))
+            data=part.get_payload(decode=True)
+            self.assertLessEqual(len(data),1024)
+            raw.append(data)
+            response=incoming()
+            response.replace_header('In-Reply-To',str(m['Message-ID']))
+            self.assertIsNone(parse(response))
+        with zipfile.ZipFile(io.BytesIO(b''.join(raw))) as z:
+            self.assertEqual(z.read('报告.pdf'),first)
+            self.assertEqual(z.read('报告 (2).pdf'),second)
+    def test_combined_overflow_can_fit_in_one_zip(self):
+        self.add('a.txt',b'a'*900)
+        self.add('b.txt',b'b'*600)
+        self.add('c.txt',b'c'*10000)
+        res=deliver(ACCOUNT,dict(self.job,acceptReplies=False))
+        summary,extra=self.messages()
+        self.assertIn('已关闭邮件回复',summary.get_body().get_content())
+        self.assertEqual((res['attachments'],res['packed'],res['partsSent']),(1,2,1))
+        part,=extra.iter_attachments()
+        self.assertTrue(part.get_filename().endswith('.zip'))
+        with zipfile.ZipFile(io.BytesIO(part.get_payload(decode=True))) as z:
+            self.assertEqual(z.namelist(),['b.txt','c.txt'])
+    def test_same_checks_apply_before_compression(self):
+        self.add('draft.txt',b' '* (MIB-3)+b'api_key=example-value')
+        self.add('private.zip',b'x'*1100)
+        os.utime(self.add('old.pdf',b'x'*1100),(1,1))
+        self.job['paths'].append('../elsewhere.pdf')
+        res=deliver(ACCOUNT,self.job)
+        self.assertEqual(res['skipped'],4)
+        for reason in ('疑似含敏感信息','受保护路径','旧文件','工作目录以外'):
+            self.assertIn(reason,res['skipSummary'])
+        self.assertEqual(len(self.messages()),1)
+    def test_bounded_batch_and_no_partial_archive_when_too_many_parts(self):
+        self.add('a.zip',os.urandom(41*1024))
+        self.add('b.zip',os.urandom(2048))
+        with patch('mail.MAX_BATCH',42*1024):
+            res=deliver(ACCOUNT,self.job)
+        self.assertEqual(res['skipped'],2)
+        self.assertIn('超过 40 卷',res['skipSummary'])
+        self.assertIn('扫描总量',res['skipSummary'])
+        self.assertEqual(len(self.messages()),1)
+    def test_partial_failure_preserves_summary_and_confirmed_count(self):
+        self.add('a.zip',os.urandom(4096))
+        for exc in [smtplib.SMTPDataError(552,b'rejected'),OSError('private details')]:
+            self.client.send_message.reset_mock()
+            self.client.send_message.side_effect=[{}, {},exc]
+            res=deliver(ACCOUNT,self.job)
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['partsSent'],1)
+            self.assertGreater(res['partsTotal'],1)
+            self.assertNotIn('private details',res['partError'])
+            self.assertEqual(self.client.send_message.call_count,3)
+    def test_summary_failure_never_sends_parts(self):
+        self.add('a.zip',os.urandom(4096))
+        self.client.send_message.side_effect=OSError()
+        self.assertEqual(deliver(ACCOUNT,self.job),{'error':'uncertain'})
+        self.assertEqual(self.client.send_message.call_count,1)
+    def test_idle_connection_checked_before_first_envelope(self):
+        self.add('large.pdf',b'a'*3000)
+        self.client.noop.side_effect=smtplib.SMTPServerDisconnected()
+        with patch('mail.time.monotonic',side_effect=[1,70]):
+            result=deliver(ACCOUNT,self.job)
+        self.assertEqual(result['partsSent'],1)
+        self.assertEqual(self.client.send_message.call_count,2)
+        self.client.noop.assert_called_once()
+    def test_settings_and_smtp_wire_size(self):
+        self.assertEqual(attachment_limit({'attachmentMiB':20}),20*MIB)
+        self.assertEqual(attachment_limit({'attachmentMiB':999}),1024)
+        self.client.esmtp_features={'size':str(512*1024)}
+        self.add('large.pdf',os.urandom(600*1024))
+        self.job['attachmentMiB']=20
+        res=deliver(ACCOUNT,self.job)
+        self.assertGreater(res['partsTotal'],1)
+        for msg in self.messages():self.assertLess(len(msg.as_bytes()),512*1024)
+    def test_zip_failure_keeps_summary_and_small_attachments(self):
+        self.add('note.md',b'ok')
+        self.add('big.pdf',b'a'*2048)
+        with patch('mail.zipfile.ZipFile',side_effect=OSError()):
+            res=deliver(ACCOUNT,self.job)
+        self.assertEqual((res['attachments'],res['skipped']),(1,1))
+        self.assertIn('压缩失败',res['skipSummary'])
+        self.assertEqual(len(self.messages()),1)
 
 class Transport(unittest.TestCase):
     def test_readable_subject_and_hidden_reply_id(self):

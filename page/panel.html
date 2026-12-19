@@ -8,7 +8,12 @@
 <div class="row"><div><span>接收与回复</span><strong id="to">—</strong></div><button id="test">发送测试邮件</button></div>
 </section>
 <section class="switches">
-<label><div>附上本轮成果<p>仅附上最终答复中链接的本轮新增或修改的项目文件。最多 8 个，合计 12 MiB。未附上的原因可在投递记录查看。</p></div><input id="attachments" type="checkbox"></label>
+<label><div>附上本轮成果<p>只发送最终答复中链接的本轮新增或修改的项目文件，每轮最多 8 个。未附上的原因见投递记录。</p></div><input id="attachments" type="checkbox"></label>
+<label><div>单封附件上限<p>按附件原始大小合计，邮件编码后会更大。服务器声明的上限较低时会自动下调。</p></div>
+<select id="attachmentMiB" aria-label="单封附件上限" disabled>
+<option value="8">8 MiB</option><option value="12" selected>12 MiB</option><option value="16">16 MiB</option><option value="20">20 MiB</option><option value="24">24 MiB</option><option value="28">28 MiB</option><option value="32">32 MiB</option>
+</select></label>
+<label><div>超限自动压缩分卷<p>简报装不下的文件会打包成 ZIP，最多另发 40 封。收齐后放在同一目录，用 7-Zip 打开 .001。继续任务请回复原简报。</p></div><input id="splitAttachments" type="checkbox" disabled></label>
 <label><div>允许回信继续任务<p id="bridge">正在检查续跑插件…</p></div><input id="replies" type="checkbox"></label>
 <label><div>直接投递到已打开的会话<p>默认开启。原轮次完成后，回信会作为新一轮输入交给已打开的 Codex 会话，沿用原会话权限。已开始执行的输入无法撤回。</p></div><input id="desktop" type="checkbox" disabled></label>
 <label><div>发送任务报错通知<p>例如模型容量不足、服务错误或任务失败。错误通知只报告情况，不会自动重试，也不接受邮件回复。</p></div><input id="errors" type="checkbox" disabled></label>

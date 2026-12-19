@@ -6,7 +6,7 @@ const states={out:'待发送',sending:'发送中',sent:'已发送',deferred:'等
 const execution={queued:'回信已排队',busy:'等会话释放',starting:'核对会话',submitted:'待桌面确认',watch:'桌面执行中',running:'已启动',waiting:'等待额度',stopping:'正在停止',review:'续跑需检查',skipped:'已跳过',cancelled:'已取消',done:'续跑完成'}
 const time=n=>new Date(n).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 const el=(tag,text,css='')=>{const n=document.createElement(tag);n.textContent=text;n.className=css;return n}
-let s,busy=false,notice='',until=0,recoveries=[]
+let s,busy=false,notice='',until=0,recoveries=[],pendingSettings
 function message(t){$('alert').hidden=!t;$('alert').textContent=t}
 function render(x){
   s=x
@@ -18,6 +18,9 @@ function render(x){
   $('test').disabled=!s.enabled||!s.user
   $('poll').disabled=!s.enabled||!s.replies
   $('attachments').checked=s.attachments
+  $('attachmentMiB').value=String(s.attachmentMiB)
+  $('splitAttachments').checked=s.splitAttachments
+  $('attachmentMiB').disabled=$('splitAttachments').disabled=!s.attachments
   $('replies').checked=s.replies
   $('desktop').checked=s.desktop
   $('desktop').disabled=!s.enabled||!s.replies||!s.bridge
@@ -32,8 +35,10 @@ function render(x){
   const entries=s.items.map(j=>{
     const row=el('article','','entry'),body=el('div','')
     body.append(el('time',time(j.created)+' · '+types[j.kind]),el('div',j.title,'title'),el('div',(j.note||states[j.state])+(j.count?' · 附件 '+j.count:'')+(j.skipped?' · 跳过 '+j.skipped:''),'note'))
+    if(j.partsTotal)body.append(el('div','另行压缩 '+j.packed+' 个文件 · 服务器已确认 '+j.partsSent+'/'+j.partsTotal+' 封','note'))
+    if(j.partError)body.append(el('div',j.partError+'。请核对收件箱，缺卷时无法解压。','note reasons'))
     if(j.skipSummary)body.append(el('div','未附上：'+j.skipSummary,'note reasons'))
-    row.append(body,el('span',execution[j.execution]||states[j.state],['error','bad'].includes(j.state)||['review','busy','skipped'].includes(j.execution)?'tag warn':'tag'))
+    row.append(body,el('span',execution[j.execution]||states[j.state],j.partError||['error','bad'].includes(j.state)||['review','busy','skipped'].includes(j.execution)?'tag warn':'tag'))
     return row
   })
   if(!entries.length){const empty=el('div','任务结束或出现提问时，投递记录会显示在这里。');empty.id='blank';entries.push(empty)}
@@ -48,7 +53,10 @@ function render(x){
   }))
 }
 async function api(action='status',data={}){
-  if(busy)return
+  if(busy){
+    if(action==='settings')pendingSettings={...pendingSettings,...data}
+    return
+  }
   busy=true
   try{
     const r=await fetch('/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-Mail-UI':key},body:JSON.stringify(data)})
@@ -65,13 +73,21 @@ async function api(action='status',data={}){
     }
     render(x)
   }catch(e){message(e.message);notice=e.message;until=Date.now()+7000}
-  finally{busy=false}
+  finally{
+    busy=false
+    if(pendingSettings){
+      const changes=pendingSettings
+      pendingSettings=null
+      void api('settings',changes)
+    }
+  }
 }
 $('power').onclick=()=>api('settings',{enabled:!s.enabled})
 $('setup').onclick=()=>api('setup')
 $('poll').onclick=()=>api('poll')
 $('test').onclick=()=>api('test')
 $('track').onclick=()=>api('recoveries')
-for(const k of ['attachments','replies','desktop','errors'])$(k).onchange=()=>api('settings',{[k]:$(k).checked})
+$('attachmentMiB').onchange=()=>api('settings',{attachmentMiB:Number($('attachmentMiB').value)})
+for(const k of ['attachments','splitAttachments','replies','desktop','errors'])$(k).onchange=()=>api('settings',{[k]:$(k).checked})
 api()
 setInterval(()=>{if(!document.hidden)api()},4000)
