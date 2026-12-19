@@ -79,7 +79,7 @@ async function until(condition) {
 }
 try {
   await mail.config()
-  mail.set({desktop:true})
+  assert.equal(mail.desktopOn(),true)
   queue.newTask(folder,'Reply OK.')
   await until(()=>queue.s.jobs[0].thread)
   const initial=queue.s.jobs[0]
@@ -88,7 +88,7 @@ try {
   console.log('First notification',mail.s.items[0].kind)
   assert.equal(mail.s.items[0].kind,'live')
   mail.accept(mail.s.items[0],'MAIL_ANSWER_OK')
-  await until(()=>mail.s.items[1]?.state==='sent')
+  await until(()=>mail.s.items[1]?.state==='sent' && initial.state==='done')
   assert.equal(initial.state,'done')
   assert.equal(dispatches.length,2)
   assert.equal(answered,true)

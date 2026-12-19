@@ -26,6 +26,28 @@ function fixture(){
   f.tick=async()=>{await f.mail.tick();await Bun.sleep(2)}
   return f
 }
+test('desktop delivery defaults on for settings without a desktop preference and requires enabled replies',async()=>{
+  const f=fixture()
+  expect(f.mail.view().desktop).toBeTrue()
+  expect(f.saved.desktop).toBeTrue()
+  expect(f.mail.desktopOn()).toBeFalse()
+  await f.mail.config()
+  expect(f.mail.desktopOn()).toBeTrue()
+  f.mail.set({replies:false})
+  expect(f.mail.desktopOn()).toBeFalse()
+  f.mail.set({replies:true,enabled:false})
+  expect(f.mail.desktopOn()).toBeFalse()
+})
+test('an explicit desktop delivery preference survives restarts',async()=>{
+  const f=fixture()
+  for(const desktop of [false,true]){
+    f.mail.set({desktop})
+    f.restart()
+    await f.mail.config()
+    expect(f.mail.view().desktop).toBe(desktop)
+    expect(f.mail.desktopOn()).toBe(desktop)
+  }
+})
 test('use the current sidebar name, only the final folder, never raw prompts or IDs',()=>{
   const home=mkdtempSync(join(tmpdir(),'mail-titles-')),id=randomUUID()
   const db=new Database(join(home,'state_5.sqlite'),{create:true})

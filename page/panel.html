@@ -10,7 +10,7 @@
 <section class="switches">
 <label><div>附上本轮成果<p>只附上答复中链接的本轮项目文件，最多 8 个、共 12 MB。</p></div><input id="attachments" type="checkbox"></label>
 <label><div>允许回信继续任务<p id="bridge">正在检查续跑插件…</p></div><input id="replies" type="checkbox"></label>
-<label><div>直接投递到已打开的会话<p>原轮次完成后，将回信作为用户输入交给占用会话的 Codex 进程。沿用原会话权限。已开始执行的输入无法撤回。</p></div><input id="desktop" type="checkbox" disabled></label>
+<label><div>直接投递到已打开的会话<p>默认开启。原轮次完成后，回信会作为新一轮输入交给已打开的 Codex 会话，沿用原会话权限。已开始执行的输入无法撤回。</p></div><input id="desktop" type="checkbox" disabled></label>
 <label><div>发送任务报错通知<p>例如模型容量不足、服务错误或任务失败。错误通知只报告情况，不会自动重试，也不接受邮件回复。</p></div><input id="errors" type="checkbox" disabled></label>
 </section>
 <div class="row"><button id="poll">立即检查回信</button></div>
