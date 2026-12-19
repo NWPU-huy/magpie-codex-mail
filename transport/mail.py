@@ -119,20 +119,37 @@ def deliver(a,job):
     return {'ok':True,'attachments':n,'skipped':skipped}
 
 class Extract(HTMLParser):
+    blocks=('p','div','li','tr')
     def __init__(self):
         super().__init__()
         self.parts=[]
         self.ignore=False
         self.hidden=0
+        self.after_block=False
     def handle_starttag(self,tag,attrs):
         if tag in ('script','style','head'):self.hidden+=1
         if tag in ('blockquote','hr') or any(re.search('quote|mailoriginal|divrplyfwdmsg|appendonsend|originalcontent|signature',v or '',re.I) for k,v in attrs if k in ['id','class']):self.ignore=True
-        if tag in ('br','p','div','li','tr'):self.parts.append('\n')
+        if tag=='br' or tag in self.blocks:
+            self.parts.append('\n')
+            self.after_block=False
     def handle_endtag(self,tag):
         if tag in ('script','style','head'):self.hidden=max(self.hidden-1,0)
+        if tag in self.blocks:self.after_block=True
     def handle_data(self,text):
-        if not self.ignore and not self.hidden:self.parts.append(text)
+        if self.ignore or self.hidden:return
+        # An inline quote label can follow a closing block without a <br>.
+        if self.after_block:
+            if not text.strip():return
+            self.parts.append('\n')
+            self.after_block=False
+        self.parts.append(text)
 
+# QQ may put a plain label outside the quoted block. Match the entire line
+# so a sentence mentioning the original message stays in the reply.
+ORIGINAL_LABEL=re.compile(
+    r'(?:[-_–—－]{2,}\s*)?(?:原\s*(?:始\s*)?邮\s*件|original\s+message)'
+    r'(?:\s*[:：])?(?:\s*[-_–—－]{2,})?',re.I)
+LABEL_FORMATTING=str.maketrans('','','\ufeff\u2060\u200c\u200d\u200e\u200f')
 QUOTE=re.compile(r'^(?:>|-{2,}\s*(?:原始邮件|原邮件|转发|original message|forwarded message)|_{5,}|On .+wrote\s*[:：]|(?:发件人|发送时间|原始邮件|From|Sent|Date|主题)\s*[:：]|在.{1,220}写道\s*[:：]|.*<[^>]+@[^>]+>.*写道|--\s*$|(?:发自|来自|发送自).{0,18}(?:邮箱|iPhone|iPad|Android)|Sent from my|获取 Outlook|—— Magpie|请保留原主题)',re.I)
 def clean(msg):
     part=msg.get_body(preferencelist=('plain','html'))
@@ -142,8 +159,10 @@ def clean(msg):
         extract=Extract();extract.feed(s);s=''.join(extract.parts)
     lines=[]
     for line in s.replace('\u200b','').replace('\xa0',' ').splitlines():
-        if QUOTE.match(line.strip()):break
-        lines.append(line.rstrip())
+        label=line.translate(LABEL_FORMATTING).strip()
+        if ORIGINAL_LABEL.fullmatch(label) or QUOTE.match(label):break
+        # Preserve joiners in actual text (including emoji), not empty padding.
+        lines.append(line.rstrip() if label else '')
     text='\n'.join(lines).strip()
     if not text or len(text)>6000 or TOKEN.search(text) or re.search(r'[\x00-\x08\x0b-\x1f]',text):return ''
     return text

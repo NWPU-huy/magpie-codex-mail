@@ -71,6 +71,26 @@ class Transport(unittest.TestCase):
         self.assertEqual(parse(incoming('<div>下一步</div><blockquote>旧内容</blockquote>',True))['text'],'下一步')
         self.assertIsNone(parse(incoming('> 只有引用')))
         self.assertIsNone(parse(incoming('x'*6100)))
+    def test_original_mail_dividers(self):
+        for divider in ('         原始邮件', '\u3000原邮件\xa0', '\ufeff原始\u200b邮\u2060件',
+                        '—— 原始邮件 ——', '原 始 邮 件', 'Original Message', 'ORIGINAL\xa0MESSAGE：'):
+            with self.subTest(divider=divider):
+                body='第一行\n\n第二行\n\n'+divider
+                self.assertEqual(parse(incoming(body))['text'],'第一行\n\n第二行')
+                self.assertEqual(parse(incoming(body+'\n旧内容'))['text'],'第一行\n\n第二行')
+        self.assertIsNone(parse(incoming('原始邮件\n旧内容')))
+    def test_original_mail_label_outside_html_quote(self):
+        body='<div>继续</div><div>&nbsp;<span>原始</span>邮件&nbsp;</div><blockquote>旧内容</blockquote>'
+        self.assertEqual(parse(incoming(body,True))['text'],'继续')
+        body='<p>第一行</p><div>继续</div>&nbsp;<span>原始邮件</span><hr>旧内容'
+        self.assertEqual(parse(incoming(body,True))['text'],'第一行\n继续')
+        self.assertIsNone(parse(incoming('<p>原始邮件</p><div class="quote">旧内容</div>',True)))
+    def test_invisible_padding_cannot_start_a_turn(self):
+        self.assertIsNone(parse(incoming('\ufeff\n\u2060\n原始邮件\n旧内容')))
+        self.assertEqual(parse(incoming('继续 👩\u200d💻\n\u2060\n原始邮件'))['text'],'继续 👩\u200d💻')
+    def test_original_mail_mentions_are_body_text(self):
+        body='请保留原始邮件\n原始邮件中的附件请单独保存。\nOriginal Message is a label.\n- 原始邮件\n- 回复'
+        self.assertEqual(parse(incoming(body))['text'],body)
     def test_headers(self):
         for key,value in [('From','different@example.com'),('To','other@example.com'),('Subject','回复: [MP-'+'a'*32+']'),('In-Reply-To','<mp.'+'a'*32+'@example.com>')]:
             m=incoming();m.replace_header(key,value)
