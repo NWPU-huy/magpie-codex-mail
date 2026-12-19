@@ -1,5 +1,6 @@
 """Single-operation mail transport. Only JSON passes over the local stdio pipes."""
 import sys, re, json, mimetypes, ssl, imaplib, smtplib, os
+from collections import Counter
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email import policy
@@ -15,9 +16,21 @@ PRIVATE=re.compile(r'(?:^|[/\\_. -])(?:auth|private|secrets?|credentials?|sessio
 MAX_BYTES=12*1024*1024
 MAX_MESSAGE=400000
 
-def files(job):
+class SkipAttachment(Exception):
+    """Only static, path-free labels may appear in the delivery report."""
+
+def skip_summary(reasons):
+    return '；'.join(f'{reason} × {count}' for reason,count in reasons.items())
+
+def files(job,reasons=None):
     if not job.get('paths'): return [],0
-    root=Path(job['cwd']).resolve(strict=True)
+    if reasons is None:reasons=Counter()
+    try:
+        root=Path(job['cwd']).resolve(strict=True)
+        if not root.is_dir():raise OSError()
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError):
+        reasons['工作目录不可用']+=len(job['paths'])
+        return [],len(job['paths'])
     total=0
     chosen=[]
     skipped=0
@@ -27,33 +40,46 @@ def files(job):
             val=unquote(link.strip()).strip('<>')
             val=re.sub(r'^file:///(?=[A-Za-z]:)', '',val, flags=re.I)
             val=re.sub(r'^/(?=[A-Za-z]:[/\\])','',val)
-            if val.startswith(('//','\\\\')) or ':' in val[2:] or '?' in val or '\0' in val: raise ValueError()
+            if val.startswith(('//','\\\\')) or ':' in val[2:] or '?' in val or '\0' in val:
+                raise SkipAttachment('不是有效的本地文件路径')
             p=Path(val)
             if not p.is_absolute(): p=root/p
+            if not p.is_relative_to(root) or '..' in p.parts:raise SkipAttachment('工作目录以外')
             rel=p.relative_to(root)
-            if any(x.startswith('.') or x in ('node_modules','__pycache__') for x in rel.parts):raise ValueError()
-            if PRIVATE.search(str(rel)) or p.suffix.lower().lstrip('.') not in SAFE_EXT: raise ValueError()
+            if PRIVATE.search(str(rel)) or any(x.startswith('.') or x in ('node_modules','__pycache__') for x in rel.parts):
+                raise SkipAttachment('受保护路径')
             current=root
             for part in rel.parts:
                 current=current/part
-                if current.is_symlink() or getattr(current,'is_junction',lambda:False)():raise ValueError()
-            if p.resolve(strict=True)!=p or not p.is_file() or p in seen: continue
+                if current.is_symlink() or getattr(current,'is_junction',lambda:False)():raise SkipAttachment('链接或重定向路径')
+            if p.resolve(strict=True)!=p:raise SkipAttachment('链接或重定向路径')
+            if p.is_dir():raise SkipAttachment('文件夹不能直接附送')
+            if not p.is_file() or p.suffix.lower().lstrip('.') not in SAFE_EXT:raise SkipAttachment('不支持的文件类型')
+            if p in seen:continue
             seen.add(p)
-            if len(chosen)>=8: raise ValueError()
+            if len(chosen)>=8:raise SkipAttachment('已达 8 个附件上限')
             with p.open('rb') as f:
                 stat=os.fstat(f.fileno())
-                if stat.st_nlink!=1 or stat.st_mtime*1000 < job['start']-2000 or stat.st_mtime*1000 > job['end']+2000: raise ValueError()
-                if total+stat.st_size>MAX_BYTES:raise ValueError()
+                if stat.st_nlink!=1:raise SkipAttachment('硬链接')
+                if stat.st_size>MAX_BYTES:raise SkipAttachment('单个文件超过 12 MiB')
+                if stat.st_mtime*1000 < job['start']-2000:raise SkipAttachment('本轮开始前的旧文件')
+                if stat.st_mtime*1000 > job['end']+2000:raise SkipAttachment('本轮结束后有改动')
+                if total+stat.st_size>MAX_BYTES:raise SkipAttachment('附件合计会超过 12 MiB')
                 data=f.read(MAX_BYTES-total+1)
-                if len(data)!=stat.st_size or os.fstat(f.fileno()).st_mtime_ns!=stat.st_mtime_ns:raise ValueError()
+                if len(data)!=stat.st_size or os.fstat(f.fileno()).st_mtime_ns!=stat.st_mtime_ns:raise SkipAttachment('读取期间文件有改动')
             if re.search(rb'-----BEGIN [\w ]*PRIVATE KEY-----|\bsk-[\w-]{20,}|(?:password|api_key|access_token)\s*[:=]\s*["\x27]?[^\s"\x27]{8,}',data,re.I):
-                raise ValueError()
+                raise SkipAttachment('疑似含敏感信息')
             total+=len(data)
             chosen.append((p.name,data))
-        except (OSError,ValueError,RuntimeError,KeyError): skipped+=1
+        except SkipAttachment as exc:reason=str(exc)
+        except FileNotFoundError:reason='找不到文件'
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError):reason='无法读取或核实文件'
+        else:continue
+        reasons[reason]+=1
+        skipped+=1
     return chosen, skipped
 
-def make_message(a,job):
+def make_message(a,job,reasons=None):
     token=job['token']
     if not re.fullmatch('[a-f0-9]{32}',token): raise ValueError()
     kind=job['kind']
@@ -68,8 +94,8 @@ def make_message(a,job):
     msg['Subject']='【'+category+'】'+title
     msg['Auto-Submitted']='auto-generated'
     msg['X-Auto-Response-Suppress']='All'
-    try: items,skipped=files(job) if kind in ('done','ask') else ([],0)
-    except (OSError,ValueError,RuntimeError): items,skipped=[],len(job.get('paths') or [])
+    if reasons is None:reasons=Counter()
+    items,skipped=files(job,reasons) if kind in ('done','ask') else ([],0)
     if kind=='test': items=[('Magpie-mail-test.txt','邮件附件测试成功。\n此文件仅含示例文字，没有任何任务内容。\n'.encode())]
     if job.get('obsolete'):
         action='会话已有新一轮，请到最新一轮继续。'
@@ -89,7 +115,7 @@ def make_message(a,job):
         action='直接回复本邮件，回信内容将作为同一会话的下一条用户输入。'
     sections=[category+'  /  '+title,job['body'][:6500]]
     if items: sections+=['随信附件（%d）\n'%len(items)+'\n'.join('• '+n for n,_ in items)]
-    if skipped: sections+=['另有 %d 个链接因文件类型、位置、大小或修改时间等限制未附上，请到原会话查看。'%skipped]
+    if skipped: sections+=['未附上 %d 项：%s。请到原会话查看。'%(skipped,skip_summary(reasons))]
     sections+=[action]
     if kind!='notice' and job.get('acceptReplies',True):
         sections+=['请保留原主题，把回复写在引用文字上方。每封邮件只接受一次回复，最长有效期 48 小时。新一轮开始后旧邮件失效。']
@@ -102,7 +128,8 @@ def make_message(a,job):
     return msg,len(items),skipped
 
 def deliver(a,job):
-    msg,n,skipped=make_message(a,job)
+    reasons=Counter()
+    msg,n,skipped=make_message(a,job,reasons)
     accepted=False
     sending=False
     try:
@@ -116,7 +143,7 @@ def deliver(a,job):
         if not accepted:
             if sending:return {'error':'uncertain'}
             raise
-    return {'ok':True,'attachments':n,'skipped':skipped}
+    return {'ok':True,'attachments':n,'skipped':skipped,'skipSummary':skip_summary(reasons)}
 
 class Extract(HTMLParser):
     blocks=('p','div','li','tr')

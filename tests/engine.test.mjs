@@ -163,6 +163,15 @@ test('deduplicates final and replay, accepts only once after restart',async()=>{
   expect(JSON.stringify(f.mail.view())).not.toContain(token)
   expect(JSON.stringify(f.saved)).not.toContain('重复')
 })
+test('attachment explanations survive a restart without retaining file paths',async()=>{
+  const f=fixture()
+  const request=f.mail.api.request
+  f.mail.api.request=async p=>p.op==='send'?{ok:true,attachments:0,skipped:1,skipSummary:'找不到文件 × 1'}:request(p)
+  f.mail.watch(f.s.thread);await f.tick();await f.tick();f.restart()
+  expect(f.mail.view().items[0]).toMatchObject({skipped:1,count:0,skipSummary:'找不到文件 × 1'})
+  expect(f.saved.items[0].paths).toBeUndefined()
+  expect(JSON.stringify(f.mail.view())).not.toContain('result.pdf')
+})
 test('a completion following a mail reply is watched without a gateway request',async()=>{
   const f=fixture(),oldTurn=f.s.turn
   f.mail.watch(f.s.thread)
@@ -305,6 +314,7 @@ test('questions parse multi-row answers, sensitive questions and external URLs s
   expect(answers(multi,'1. A\n2. 说明').note.answers).toEqual(['说明'])
   expect(answers(multi,'一行')).toBeNull()
   expect(artifacts('[文件](</D:/项目/文 件.pdf>) [网址](https://example.org) [图](./a.png)')).toEqual(['/D:/项目/文 件.pdf','./a.png'])
+  expect(artifacts('[报告](D:/项目/报告(修订).pdf) [图](./图(1).png) [外部](https://example.org/a(b).pdf) :codex-file-citation{path="source.pdf" purpose="source"}')).toEqual(['D:/项目/报告(修订).pdf','./图(1).png'])
   expect(cleanText('结果\nAPI_KEY=fake_key')).not.toContain('fake_key')
 })
 test('incremental desktop records handle async acknowledgement and manual answers',()=>{

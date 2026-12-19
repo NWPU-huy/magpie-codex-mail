@@ -32,6 +32,7 @@ function render(x){
   const entries=s.items.map(j=>{
     const row=el('article','','entry'),body=el('div','')
     body.append(el('time',time(j.created)+' · '+types[j.kind]),el('div',j.title,'title'),el('div',(j.note||states[j.state])+(j.count?' · 附件 '+j.count:'')+(j.skipped?' · 跳过 '+j.skipped:''),'note'))
+    if(j.skipSummary)body.append(el('div','未附上：'+j.skipSummary,'note reasons'))
     row.append(body,el('span',execution[j.execution]||states[j.state],['error','bad'].includes(j.state)||['review','busy','skipped'].includes(j.execution)?'tag warn':'tag'))
     return row
   })

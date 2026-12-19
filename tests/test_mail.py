@@ -7,7 +7,7 @@ from unittest.mock import patch
 from contextlib import contextmanager
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'transport'))
 from account import cursor,dpapi
-from mail import reply,files,make_message,clean,poll
+from mail import reply,files,make_message,clean,poll,deliver,MAX_BYTES
 ACCOUNT={'user':'sender@example.com','to':'receiver@example.com','cursor':[1,0]}
 TOKEN='f1a9'*8
 
@@ -117,6 +117,48 @@ class Transport(unittest.TestCase):
             received=BytesParser(policy=policy.default).parsebytes(m.as_bytes())
             self.assertEqual(next(received.iter_attachments()).get_filename(),'成果.pdf')
             self.assertEqual(str(received['To']),ACCOUNT['to'])
+    def test_skip_summary_has_reasons_not_file_names_or_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'report(1).pdf').write_bytes(b'new')
+            (root/'draft.docx').write_bytes(b'old')
+            os.utime(root/'draft.docx',(1,1))
+            (root/'folder').mkdir()
+            with (root/'huge.zip').open('wb') as big:big.truncate(MAX_BYTES+1)
+            paths=['folder','old-path.zip','missing.pdf','draft.docx','huge.zip','../other.docx','report(1).pdf']
+            now=time.time()*1000
+            job=dict(kind='done',paths=paths,cwd=tmp,start=now-10000,end=now,token=TOKEN,title='项目',body='完成')
+            with patch('mail.smtp') as fake:
+                result=deliver(ACCOUNT,job)
+                msg=fake.return_value.__enter__.return_value.send_message.call_args.args[0]
+            self.assertEqual((result['attachments'],result['skipped']),(1,6))
+            note=result['skipSummary']
+            for item in ('文件夹不能直接附送 × 1','找不到文件 × 2','本轮开始前的旧文件 × 1',
+                         '单个文件超过 12 MiB × 1','工作目录以外 × 1'):
+                self.assertIn(item,note)
+            body=msg.get_body().get_content()
+            self.assertIn(note,body)
+            for name in paths[:-1]:
+                self.assertNotIn(name,body)
+            self.assertNotIn(tmp,note)
+            self.assertEqual([p.get_filename() for p in msg.iter_attachments()],['report(1).pdf'])
+    def test_attachment_count_total_and_unavailable_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            names=[f'{i}.txt' for i in range(9)]
+            for name in names:(root/name).write_bytes(b'abc')
+            now=time.time()*1000
+            job=dict(kind='done',paths=names,cwd=tmp,start=now-10000,end=now,token=TOKEN,title='项目',body='完成')
+            msg,n,k=make_message(ACCOUNT,job)
+            self.assertEqual((n,k),(8,1))
+            self.assertIn('8 个附件上限',msg.get_body().get_content())
+            with patch('mail.MAX_BYTES',5):
+                msg,n,k=make_message(ACCOUNT,job)
+                self.assertEqual((n,k),(1,8))
+                self.assertIn('合计会超过',msg.get_body().get_content())
+            msg,n,k=make_message(ACCOUNT,dict(job,cwd=str(root/'missing')))
+            self.assertEqual((n,k),(0,9))
+            self.assertIn('工作目录不可用',msg.get_body().get_content())
     def test_163_missing_uidnext(self):
         class Mailbox:
             initial_count=0
