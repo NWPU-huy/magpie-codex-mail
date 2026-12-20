@@ -15,7 +15,7 @@
 </select></label>
 <label><div>超限自动压缩分卷<p>简报装不下的文件会打包成 ZIP，最多另发 40 封。收齐后放在同一目录，用 7-Zip 打开 .001。继续任务请回复原简报。</p></div><input id="splitAttachments" type="checkbox" disabled></label>
 <label><div>允许回信继续任务<p id="bridge">正在检查续跑插件…</p></div><input id="replies" type="checkbox"></label>
-<label><div>直接投递到已打开的会话<p>默认开启。原轮次完成后，回信会作为新一轮输入交给已打开的 Codex 会话，沿用原会话权限。已开始执行的输入无法撤回。</p></div><input id="desktop" type="checkbox" disabled></label>
+<label><div>直接投递到已打开的会话<p>开启后，回信进入 Codex 原生输入队列，沿用原会话权限。若一直显示待桌面确认，请打开原会话。关闭后允许后台执行。已开始执行的输入无法撤回。</p></div><input id="desktop" type="checkbox" disabled></label>
 <label><div>发送任务报错通知<p>例如模型容量不足、服务错误或任务失败。错误通知只报告情况，不会自动重试，也不接受邮件回复。</p></div><input id="errors" type="checkbox" disabled></label>
 </section>
 <div class="row"><button id="poll">立即检查回信</button></div>

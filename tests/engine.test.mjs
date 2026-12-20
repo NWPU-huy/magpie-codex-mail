@@ -26,6 +26,69 @@ function fixture(){
   f.tick=async()=>{await f.mail.tick();await Bun.sleep(2)}
   return f
 }
+test('resume turn registration survives restart, stale history and a fast completion without a gateway hook',async()=>{
+  const f=fixture(),thread=f.s.thread,turn=randomUUID()
+  await f.mail.config()
+  f.mail.followTurn(thread,turn)
+  f.mail.followTurn(thread,turn)
+  expect(f.saved.watch[thread].targets).toHaveProperty(turn)
+  f.restart()
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  f.s.turn=turn
+  f.s.end=now-10000;f.s.start=now-12000
+  f.s.partial=true
+  await f.tick();expect(f.sent).toHaveLength(0)
+  f.s.partial=false
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]).toMatchObject({thread,turn,kind:'done',paths:['result.pdf'],acceptReplies:true})
+  f.mail.followTurn(thread,turn)
+  f.mail.watch(thread);await f.tick();await f.tick()
+  expect(f.sent).toHaveLength(1)
+})
+test('only the explicitly resumed turn is mailed when the user already sent an adjustment',async()=>{
+  const f=fixture(),prior={...f.s},older={...f.s,turn:randomUUID()}
+  f.s.turn=randomUUID()
+  f.mail.api.inspect=(_file,_id,_cache,previous)=>{previous?.(older);previous?.(prior);return f.s}
+  await f.mail.config()
+  f.mail.followTurn(prior.thread,prior.turn)
+  await f.tick();await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]).toMatchObject({turn:prior.turn,obsolete:true,acceptReplies:false})
+  expect(f.mail.view().watch).toBe(0)
+})
+test('resume and gateway observations deduplicate; paused mail and account changes drop pending results',async()=>{
+  for(const mode of ['both','pause','change']){
+    const f=fixture()
+    await f.mail.config()
+    f.mail.followTurn(f.s.thread,f.s.turn)
+    if(mode==='both')f.mail.watch(f.s.thread)
+    if(mode==='pause'){
+      f.mail.set({enabled:false})
+      f.mail.followTurn(f.s.thread,f.s.turn)
+      f.mail.set({enabled:true})
+    }
+    if(mode==='change'){
+      f.mail.api.revision=()=>2
+      const request=f.mail.api.request
+      f.mail.api.request=async p=>p.op==='info'?{identity:'new',cursor:[2,0]}:request(p)
+    }
+    await f.tick();await f.tick()
+    expect(f.sent).toHaveLength(mode==='both'?1:0)
+    expect(f.mail.view().watch).toBe(0)
+  }
+})
+test('overlapping resumed turns preserve individual outcomes without sending unrelated failures',async()=>{
+  const f=fixture(),a={...f.s,turn:randomUUID(),status:'failed',error:{message:'demo'}},b={...f.s,turn:randomUUID()}
+  f.mail.api.inspect=(_file,_id,_cache,previous)=>{previous?.({...a,turn:randomUUID()});previous?.(a);previous?.(b);return f.s}
+  await f.mail.config()
+  f.mail.followTurn(a.thread,a.turn)
+  f.mail.followTurn(b.thread,b.turn)
+  f.mail.followTurn(f.s.thread,f.s.turn)
+  await f.tick();await f.tick();await f.tick()
+  expect(f.sent.map(x=>[x.kind,x.turn])).toEqual([['error',a.turn],['done',b.turn],['done',f.s.turn]])
+})
 test('attachment preferences are opt-in, validated and passed to the mail worker',async()=>{
   const f=fixture()
   expect(f.mail.view()).toMatchObject({attachmentMiB:12,splitAttachments:false})

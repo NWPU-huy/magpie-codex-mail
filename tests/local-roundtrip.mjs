@@ -83,7 +83,7 @@ try {
   queue.newTask(folder,'Reply OK.')
   await until(()=>queue.s.jobs[0].thread)
   const initial=queue.s.jobs[0]
-  mail.watch(initial.thread)
+  // No gateway hook here: the queue must register its own background turn.
   await until(()=>mail.s.items[0]?.state==='sent')
   console.log('First notification',mail.s.items[0].kind)
   assert.equal(mail.s.items[0].kind,'live')
@@ -105,6 +105,9 @@ try {
   assert.equal(count,3)
   assert.equal(followed,true)
   assert.equal(snapshot(locate(initial.thread,folder)).userClientId,queue.s.jobs[1].id)
+  await until(()=>dispatches.some(m=>m.kind==='done' && m.turn===queue.s.jobs[1].turn))
+  assert.equal(dispatches.filter(m=>m.kind==='done' && m.turn===queue.s.jobs[1].turn).length,1)
+  assert.equal(dispatches.length,3)
   console.log('PASS | original Codex app-server consumed one synthetic QQ reply without closing')
 }finally{
   releaseWriter?.()

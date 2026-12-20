@@ -3,7 +3,7 @@ const key=document.querySelector('meta[name=instance]').content
 document.documentElement.classList.toggle('dark',new URLSearchParams(location.search).get('theme')==='dark')
 const types={test:'连接测试',done:'任务简报',ask:'等待回复',desktop:'桌面提问',live:'等待回答',notice:'本机处理',error:'任务报错',stopped:'任务已中止'}
 const states={out:'待发送',sending:'发送中',sent:'已发送',deferred:'等待原轮次',accepted:'已收回复',bad:'请重新回复',expired:'已关闭',error:'需检查',delivered:'已投递'}
-const execution={queued:'回信已排队',busy:'等会话释放',starting:'核对会话',submitted:'待桌面确认',watch:'桌面执行中',running:'已启动',waiting:'等待额度',stopping:'正在停止',review:'续跑需检查',skipped:'已跳过',cancelled:'已取消',done:'续跑完成'}
+const execution={queued:'回信已排队',busy:'等待投递',starting:'核对会话',submitted:'待桌面确认',watch:'桌面执行中',running:'已启动',waiting:'等待额度',stopping:'正在停止',review:'续跑需检查',skipped:'已跳过',cancelled:'已取消',done:'续跑完成'}
 const time=n=>new Date(n).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 const el=(tag,text,css='')=>{const n=document.createElement(tag);n.textContent=text;n.className=css;return n}
 let s,busy=false,notice='',until=0,recoveries=[],pendingSettings
@@ -30,7 +30,7 @@ function render(x){
   $('watch').textContent='跟踪中 '+s.watch+' 项'
   $('time').textContent=s.lastPoll?'最近收信检查 '+time(s.lastPoll):'有可回复邮件时开始检查'
   $('track').disabled=!s.enabled||!s.configured
-  $('watchstatus').textContent='本地任务监控 '+s.watch+' 项 · 最近经 Magpie 收到任务 '+(s.lastSeen?time(s.lastSeen):'暂无')+'。只有通过本机 Magpie 路由的 Codex 主任务会自动通知。'
+  $('watchstatus').textContent='本地任务监控 '+s.watch+' 项 · 最近经 Magpie 收到任务 '+(s.lastSeen?time(s.lastSeen):'暂无')+'。自动通知网关跟踪的 Codex 主任务和续跑插件确认的新轮次。'
   message(Date.now()<until?notice:s.issue||(!s.enabled?'已暂停，新任务不会发送邮件。':''))
   const entries=s.items.map(j=>{
     const row=el('article','','entry'),body=el('div','')
