@@ -68,6 +68,24 @@ class SplitMail(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(b''.join(raw))) as z:
             self.assertEqual(z.read('报告.pdf'),first)
             self.assertEqual(z.read('报告 (2).pdf'),second)
+    def test_code_previews_only_use_approved_source_attachments(self):
+        self.add('main.py',b'def run():\n    return 4 ** 2\n')
+        self.add('private.py',b'never_display')
+        self.add('blocked.js',b'api_key=do_not_disclose')
+        self.add('other.txt',b'not_a_source')
+        msg,n,skipped=make_message(ACCOUNT,self.job)
+        self.assertEqual((n,skipped),(2,2))
+        body=msg.get_body().get_content()
+        self.assertIn('    return 4 ** 2',body)
+        for marker in ['never_display','do_not_disclose','not_a_source']:self.assertNotIn(marker,body)
+    def test_device_prefix_also_applies_to_extra_volumes(self):
+        self.add('large.txt',os.urandom(2300))
+        deliver(ACCOUNT,dict(self.job,deviceId='台式机'))
+        mails=self.messages()
+        self.assertGreater(len(mails),1)
+        for m in mails:
+            self.assertTrue(str(m['Subject']).startswith('【台式机】'))
+            self.assertIn('电脑 ID：台式机',m.get_body().get_content())
     def test_combined_overflow_can_fit_in_one_zip(self):
         self.add('a.txt',b'a'*900)
         self.add('b.txt',b'b'*600)
@@ -287,6 +305,45 @@ class Transport(unittest.TestCase):
                 return 'OK',[b'1 (UID 1797443105)']
         m=Mailbox();self.assertEqual(cursor(m),[1,0]);m.initial_count=1
         self.assertEqual(cursor(m),[1,1797443105])
+    def test_device_and_code_survive_mime_encoding_and_long_code_has_a_transcript(self):
+        body='text\n'*1800+'~~~python\n    print(2 ** 3)\n~~~'
+        job=dict(kind='done',token=TOKEN,title='案例',body=body,deviceId='家里-PC',allowTranscript=True)
+        for kind in ('test','live','desktop','projects','projectInfo','notice','done','error','stopped','ask'):
+            msg,_,_=make_message(ACCOUNT,dict(job,kind=kind))
+            m=BytesParser(policy=policy.default).parsebytes(msg.as_bytes())
+            self.assertTrue(str(m['Subject']).startswith('【家里-PC】'))
+            self.assertIn('电脑 ID：家里-PC',m.get_body().get_content())
+            self.assertIn('    print(2 ** 3)',m.get_body().get_content())
+        msg,_,_=make_message(ACCOUNT,dict(job,body=body*5))
+        text,=msg.iter_attachments()
+        self.assertEqual(text.get_payload(decode=True).decode(),body*5)
+        msg,_,_=make_message(ACCOUNT,dict(job,body=body*5,allowTranscript=False))
+        self.assertFalse(list(msg.iter_attachments()))
+        self.assertEqual(msg.get_body().get_content().count('print(2 ** 3)'),5)
+    def test_standalone_inquiries_without_live_tokens_use_trusted_sender_only(self):
+        letters=[]
+        for subject,body in [('哪些项目可以新建聊天？',''),('问一下','有哪些项目？'),('项目列表',''),('项目列表',''),('项目列表',''),('项目列表','')]:
+            m=incoming(body)
+            m.replace_header('Subject',subject)
+            del m['In-Reply-To']
+            letters.append(m)
+        letters[2].replace_header('From','other@example.com')
+        letters[3]['Auto-Submitted']='auto-replied'
+        letters[4]['Authentication-Results']='mx.example.com; dkim=fail'
+        letters[5]['In-Reply-To']='<unrelated@example.com>'
+        reads=[]
+        class Mailbox:
+            def uid(self,cmd,*args):
+                if cmd=='SEARCH':return 'OK',[b'1 2 3 4 5 6']
+                uid,fields=args
+                if 'HEADER.FIELDS' not in fields:reads.append(uid)
+                return 'OK',[(b'x',letters[int(uid)-1].as_bytes())]
+        @contextmanager
+        def mock(a):yield Mailbox()
+        with patch('mail.imap',mock),patch('mail.cursor',return_value=(1,6)):
+            result=poll(ACCOUNT,dict(tokens=[],projects=True))
+        self.assertEqual(reads,['2'])
+        self.assertEqual(result['answers'],[dict(uid=1,subject='哪些项目可以新建聊天？',inquiry=True),dict(uid=2,text='有哪些项目？',inquiry=True)])
     def test_only_matched_bodies(self):
         calls=[]
         class Mailbox:

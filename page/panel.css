@@ -1,4 +1,7 @@
 *{box-sizing:border-box}[hidden]{display:none!important}
+.device{justify-content:flex-start;flex-wrap:wrap}.device label{font-weight:600}
+#deviceId{font:inherit;flex:1 1 110px;min-width:90px;width:100%;padding:7px 9px;border:1px solid var(--line);color:var(--type);background:var(--bg);border-radius:8px}
+.id-note{padding:6px 0 12px;border-bottom:1px solid var(--line);margin-bottom:12px}
 .entry .reasons{color:var(--amber);margin-top:5px}
 select{flex:none;font:inherit;color:var(--type);background:var(--card);border:1px solid var(--line);border-radius:9px;padding:6px 9px;cursor:pointer}
 select:disabled,input:disabled{opacity:.55;cursor:default}

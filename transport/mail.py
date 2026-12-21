@@ -15,6 +15,7 @@ from account import load, location, imap, smtp, cursor
 TOKEN = re.compile(r'\bMP-([a-f0-9]{32})\b',re.I)
 SAFE_EXT=set('pdf docx xlsx pptx doc xls ppt odt ods odp csv tsv md txt rst png jpg jpeg gif webp bmp svg mp3 wav m4a mp4 mov webm zip 7z tar gz py js mjs ts jsx tsx css html c cpp h ino java rs go v sv vhd mat ipynb'.split())
 PRIVATE=re.compile(r'(?:^|[/\\_. -])(?:auth|private|secrets?|credentials?|session|login|passwords?|tokens?|cookies?|id_rsa|passwd|config|backups?|授权码|密钥|密码|账号|凭据)(?:$|[/\\_. -])',re.I)
+SOURCE_EXT=set('py js mjs ts jsx tsx css html c cpp h ino java rs go v sv vhd'.split())
 MIB=1024*1024
 MAX_BYTES=12*MIB  # Default for installations that have not opted in.
 LIMITS=(8,12,16,20,24,28,32)
@@ -28,6 +29,12 @@ class SkipAttachment(Exception):
 
 def skip_summary(reasons):
     return '；'.join(f'{reason} × {count}' for reason,count in reasons.items())
+
+def device_tags(job):
+    device=job.get('deviceId','')
+    if not device:return '',''
+    if not re.fullmatch(r'[\w. -]{1,32}',device):raise ValueError('invalid device')
+    return '【'+device+'】','电脑 ID：'+device+'\n\n'
 
 def attachment_limit(job,client=None):
     size=job.get('attachmentMiB')
@@ -115,8 +122,9 @@ class Volumes:
         msg['Auto-Submitted']='auto-generated'
         msg['X-Auto-Response-Suppress']='All'
         title=TOKEN.sub('', ' '.join(job['title'].split()))[:110]
-        msg['Subject']=f'【成果分卷 {index}/{self.count}】{title} · {self.base}'
-        msg.set_content(f'第 {index}/{self.count} 封：{name}\n\n'+self.instructions().replace('另发','共')+
+        prefix,device=device_tags(job)
+        msg['Subject']=prefix+f'【成果分卷 {index}/{self.count}】{title} · {self.base}'
+        msg.set_content(device+f'第 {index}/{self.count} 封：{name}\n\n'+self.instructions().replace('另发','共')+
                         '\n\n这封邮件只传送文件，回复此邮件不会继续任务。',charset='utf-8',cte='base64')
         msg.add_attachment(data,maintype='application',subtype='zip' if self.count==1 else 'octet-stream',filename=name)
         return msg
@@ -184,11 +192,26 @@ def files(job,reasons=None,*,limit=None,volumes=None):
         skipped+=1
     return chosen, skipped
 
+def code_previews(items):
+    # Only preview bytes already approved for this message. Never read a new path.
+    left=12000
+    for name,data in items:
+        if not left:break
+        if Path(name).suffix.lower().lstrip('.') not in SOURCE_EXT:continue
+        try:text=data[:left*4+4].decode('utf-8-sig',errors='replace')
+        except UnicodeError:continue
+        if '\x00' in text or '\ufffd' in text[:left]:continue
+        if re.search(r'授权码|密码|口令|私钥|password|secret|bearer\s|(?:api[_ -]?key|token|cookie|authorization)["\x27]?\s*[:=]|\bgh[pousr]_|github_pat_',text,re.I):continue
+        piece=text[:left]
+        if piece:
+            yield '代码附件预览 · '+name+'\n\n'+piece+('\n…其余代码请看附件。' if len(text)>left else '')
+            left-=len(piece)
+
 def make_message(a,job,reasons=None,*,limit=None,volumes=None):
     token=job['token']
     if not re.fullmatch('[a-f0-9]{32}',token): raise ValueError()
     kind=job['kind']
-    category={'test':'连接测试','done':'任务完成','ask':'等待回复','live':'等待回复','notice':'请在本机处理','desktop':'任务提问','error':'任务报错','stopped':'任务已中止'}[kind]
+    category={'test':'连接测试','done':'任务完成','ask':'等待回复','live':'等待回复','notice':'请在本机处理','desktop':'任务提问','error':'任务报错','stopped':'任务已中止','projects':'项目清单','projectInfo':'项目通知'}[kind]
     msg=EmailMessage(policy=policy.SMTP)
     msg['From']=a['user']
     msg['To']=a['to']
@@ -196,7 +219,8 @@ def make_message(a,job,reasons=None,*,limit=None,volumes=None):
     msg['Date']=formatdate(localtime=True)
     msg['Message-ID']='<mp.'+token+'@'+a['user'].split('@')[1]+'>'
     title=' '.join(job['title'].split())[:170]
-    msg['Subject']='【'+category+'】'+title
+    prefix,device=device_tags(job)
+    msg['Subject']=prefix+'【'+category+'】'+title
     msg['Auto-Submitted']='auto-generated'
     msg['X-Auto-Response-Suppress']='All'
     if reasons is None:reasons=Counter()
@@ -205,7 +229,11 @@ def make_message(a,job,reasons=None,*,limit=None,volumes=None):
         volumes.prepare(reasons)
         skipped=sum(reasons.values())
     if kind=='test': items=[('Magpie-mail-test.txt','邮件附件测试成功。\n此文件仅含示例文字，没有任何任务内容。\n'.encode())]
-    if job.get('obsolete'):
+    if kind=='projects':
+        action='只会在本清单所属电脑上新建聊天。项目变更或电脑 ID 更改后请重新查询。'
+    elif kind=='projectInfo':
+        action='本邮件仅用于通知，不会接收任务指令。'
+    elif job.get('obsolete'):
         action='会话已有新一轮，请到最新一轮继续。'
     elif kind in ('error','stopped'):
         action='请打开原 Codex 会话查看详情。此邮件仅用于报告任务状态，不会自动重试。'
@@ -218,10 +246,18 @@ def make_message(a,job,reasons=None,*,limit=None,volumes=None):
     elif kind=='live':
         action='直接回复本邮件。单题可写答案或选项序号，多题请按题号逐行作答，例如 1. A 和 2. B。'
     elif kind=='desktop':
-        action='直接回复本邮件。单题可写答案或选项序号，多题请按题号逐行作答。回复会等这一轮结束后作为下一条输入。阻塞弹窗须在桌面操作，本机回答后回信失效。'
+        action='直接回复本邮件。单题可写答案或选项序号，多题请按题号逐行作答。智能投递可在运行中提交异步问题的答案。阻塞弹窗须在桌面操作，本机回答后回信失效。'
     else:
         action='直接回复本邮件，回信内容将作为同一会话的下一条用户输入。'
-    sections=[category+'  /  '+title,job['body'][:6500]]
+    body=job['body']
+    if kind in ('done','ask') and len(body)>24000 and job.get('allowTranscript'):
+        transcript=body.encode('utf-8')
+        budget=attachment_limit(job) if limit is None else limit
+        if len(items)+(len(volumes.sources) if volumes else 0)<8 and sum(len(d) for _,d in items)+len(transcript)<=budget:
+            items.append(('Codex-完整答复.txt',transcript))
+            body=body[:24000]+'\n…完整答复和代码请见随信文本附件。'
+    sections=[device+category+'  /  '+title,body]
+    sections.extend(code_previews(items))
     if items: sections+=['随信附件（%d）\n'%len(items)+'\n'.join('• '+n for n,_ in items)]
     if volumes and volumes.count:
         sections+=['另行压缩的成果\n'+'\n'.join('• '+n for n,_ in volumes.sources)+'\n'+volumes.instructions()+
@@ -230,6 +266,8 @@ def make_message(a,job,reasons=None,*,limit=None,volumes=None):
     sections+=[action]
     if kind!='notice' and job.get('acceptReplies',True):
         sections+=['请保留原主题，把回复写在引用文字上方。每封邮件只接受一次回复，最长有效期 48 小时。新一轮开始后旧邮件失效。']
+    if job.get('projects') and kind in ('done','ask'):
+        sections+=['想另开聊天？可以只回复“哪些项目可以新建聊天？”获取这台电脑的项目清单。']
     sections+=['—— Magpie · Codex 邮件 ——']
     msg.set_content('\n\n'.join(sections),charset='utf-8',cte='base64')
     for name,data in items:
@@ -332,7 +370,7 @@ def clean(msg):
     if not text or len(text)>6000 or TOKEN.search(text) or re.search(r'[\x00-\x08\x0b-\x1f]',text):return ''
     return text
 
-def match_headers(msg,a,tokens):
+def match_headers(msg,a,tokens,projects=False):
     def addresses(name):
         return [ad.addr_spec.lower() for header in msg.get_all(name,[]) for ad in header.addresses]
     if len(msg.get_all('From',[]))!=1 or addresses('From')!=[a['to'].lower()] or a['user'].lower() not in addresses('To'):return
@@ -341,7 +379,7 @@ def match_headers(msg,a,tokens):
     if any(len(msg.get_all(k,[]))>1 for k in ('Subject','In-Reply-To','References')):return
     subject=str(msg.get('Subject',''))
     # The name itself may describe an auto-reply or forwarding feature.
-    prefix=re.split(r'【(?:任务完成|等待回复|任务提问|请在本机处理|连接测试)】',subject,1)[0]
+    prefix=re.split(r'【(?:任务完成|等待回复|任务提问|请在本机处理|连接测试|项目清单)】',subject,1)[0]
     if re.search(r'自动回复|自动答复|回复助手|auto.?reply|out of office|delivery status|退信|转发|\bfwd?\s*[:：]',prefix,re.I):return
     legacy=TOKEN.findall(subject)
     if len(legacy)>1:return
@@ -359,8 +397,10 @@ def match_headers(msg,a,tokens):
         if legacy and legacy[0].lower()!=token:return
     elif legacy:
         token=legacy[0].lower()  # Replies to notifications from earlier versions.
+    elif projects and not re.match(r'^\s*(?:re|回复|答复)\s*[:：]',subject,re.I):
+        token='inquiry'
     else:return
-    if token not in tokens:return
+    if token!='inquiry' and token not in tokens:return
     if re.search(r'\b(?:dkim|dmarc|spf)\s*=\s*(?:fail|softfail|permerror)\b',' '.join(str(h) for h in msg.get_all('Authentication-Results',[])),re.I):return
     return token
 
@@ -374,11 +414,12 @@ def reply(raw,a,tokens):
 
 def poll(a,args):
     tokens=set(args['tokens'])
+    projects=args.get('projects') is True
     with imap(a) as m:
         validity,high=cursor(m)
         prev,low=args.get('cursor') or a['cursor'] or [validity,high]
         if validity!=prev:return {'cursor':[validity,high],'answers':[],'reset':True}
-        if high<=low or not tokens:return {'cursor':[validity,max(low,high)],'answers':[]}
+        if high<=low or not (tokens or projects):return {'cursor':[validity,max(low,high)],'answers':[]}
         # NetEase may return an empty result for FROM/SUBJECT even on a direct
         # QQ reply. Only fetch envelope fields for new UIDs and match locally.
         status,lines=m.uid('SEARCH',None,'UID',f'{low+1}:{high}')
@@ -391,13 +432,29 @@ def poll(a,args):
             head=next((p[1] for p in parts if isinstance(p,tuple)),b'')
             if not head:continue
             try:
-                if not match_headers(BytesParser(policy=policy.default).parsebytes(head,headersonly=True),a,tokens):continue
+                envelope=BytesParser(policy=policy.default).parsebytes(head,headersonly=True)
+                target=match_headers(envelope,a,tokens,projects)
+                if not target:continue
+                subject=str(envelope.get('Subject','')).strip()
+                if target=='inquiry' and re.search('项目|工程',subject) and re.search('哪些|什么|列表|清单|列出|查询|查看',subject) and len(subject)<=120:
+                    answers.append({'inquiry':True,'subject':subject,'uid':uid})
+                    continue
             except (ValueError,TypeError,UnicodeError,AttributeError,LookupError,RecursionError):continue
             status,parts=m.uid('FETCH',str(uid),'(BODY.PEEK[]<0.400001>)')
             if status!='OK':raise imaplib.IMAP4.error('Fetch')
             raw=next((p[1] for p in parts if isinstance(p,tuple)),b'')
             if not raw or len(raw)>MAX_MESSAGE: continue
-            try: item=reply(raw,a,tokens)
+            try:
+                if target=='inquiry':
+                    msg=BytesParser(policy=policy.default).parsebytes(raw)
+                    if match_headers(msg,a,tokens,True)!='inquiry':continue
+                    text=clean(msg)
+                    if len(text)<=120 and re.search('项目|工程',text):
+                        tag=subject if re.fullmatch(r'[【\[][\w. -]{1,32}[】\]]',subject) else ''
+                        answers.append({'inquiry':True,'text':tag+text,'uid':uid})
+                    continue
+                item=reply(raw,a,tokens)
+                if item and projects:item['uid']=uid
             except (ValueError,TypeError,UnicodeError,AttributeError,LookupError,RecursionError):continue
             if item:answers.append(item)
         return {'cursor':[validity,ids[19] if len(ids)>20 else high],'answers':answers}

@@ -41,7 +41,7 @@ function listen(port){
         default:return new Response(null,{status:404,headers})
       }
       return Response.json(mail.view(),{headers})
-    }catch(e){return Response.json({error:['请至少间隔一分钟','请先启用邮箱'].includes(e.message)?e.message:'本机服务暂不可用'},{headers,status:400})}
+    }catch(e){return Response.json({error:['请至少间隔一分钟','请先启用邮箱','电脑 ID 格式不正确'].includes(e.message)?e.message:'本机服务暂不可用'},{headers,status:400})}
   }})
 }
 export default {id:'magpie-codex-mail', async server(input,opts={}){

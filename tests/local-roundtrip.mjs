@@ -2,6 +2,7 @@
 import {mkdtempSync,writeFileSync,readdirSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {randomUUID} from 'node:crypto'
 import assert from 'node:assert/strict'
 import {snapshot,locate,routed} from '../../magpie-codex-resume/lib/desktop.mjs'
 import {summarize} from '../../magpie-codex-resume/lib/quota.mjs'
@@ -14,6 +15,7 @@ process.env.CODEX_HOME=folder
 let count=0,answered=false,followed=false
 let unblock,owner,steered=false
 const active=process.argv.includes('--active')
+const project=process.argv.includes('--project')
 const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   if (!new URL(req.url).pathname.endsWith('/responses')) return new Response('not found',{status:404})
   const input=await req.json()
@@ -23,7 +25,7 @@ const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   if(count===1)console.log('Input tools', input.tools.filter(t=>t.name?.includes('user_input')).map(t=>t.name))
   if(count===2)answered=JSON.stringify(input.input).includes('MAIL_ANSWER_OK')
   if(count===3)followed=JSON.stringify(input.input).includes('QQ_MAIL_FOLLOWUP_TEST')
-  const ask=count===1
+  const ask=count===1 && !project
   const item=ask?{type:'function_call',name:'request_user_input',call_id:'call_test',id:'fc_test',
     arguments:JSON.stringify({questions:[{id:'palette',header:'Choice',question:'Which?',options:[{label:'Blue',description:'Blue theme'},{label:'Red',description:'Red theme'}]}]}),status:'completed'}:
     {type:'message',id:'msg_test'+count,role:'assistant',phase:'final_answer',status:'completed',content:[{type:'output_text',text:'RESUME_OK',annotations:[]}]}
@@ -58,7 +60,7 @@ const fallback=process.argv.includes('--fallback')
 if(fallback)api.writerFree=()=>false
 api.rpc=(file,onEvent,onClose)=>{
   const rpc=new Rpc(file,onEvent,onClose)
-  if(!releaseWriter && !closed && !fallback){
+  if(!releaseWriter && !closed && !fallback && !project){
     owner=rpc
     releaseWriter=rpc.close.bind(rpc)
     rpc.close=()=>{}
@@ -68,10 +70,11 @@ api.rpc=(file,onEvent,onClose)=>{
 const queue=new Queue(store,server.port,api)
 const db=new MailStore(join(folder,'mail'))
 const dispatches=[]
+let inbox=[]
 const mail=new Mail(db,{now,locate:api.locate,revision:()=>1,resume:()=>queue,request:async p=>{
   if(p.op==='info')return {identity:'mock'}
   if(p.op==='send'){dispatches.push(p.job);return {ok:true}}
-  if(p.op==='poll')return {cursor:[1,1],answers:[]}
+  if(p.op==='poll')return {cursor:[1,1],answers:inbox.splice(0)}
 }})
 globalThis[Symbol.for('magpie.codex.mail.v1')]=mail
 async function until(condition) {
@@ -85,9 +88,42 @@ async function until(condition) {
   }while(Date.now()<deadline)
   throw Error('Timeout '+JSON.stringify(queue.s.jobs.map(j=>[j.state,j.note])))
 }
+async function testProject(){
+  const setup=new Rpc(queue.api.file())
+  let id
+  try {
+    await setup.init()
+    const result=await setup.call('project/create',{idempotencyKey:randomUUID(),name:'Sample',roots:[{path:folder}]})
+    id=result.project.id
+  }finally{setup.close()}
+  mail.set({deviceId:'本机测试'})
+  inbox=[{inquiry:true,text:'哪些项目可以新建聊天？',uid:1}]
+  await mail.poll()
+  await until(()=>dispatches.some(x=>x.kind==='projects'))
+  const menu=dispatches.find(x=>x.kind==='projects')
+  assert.equal(menu.deviceId,'本机测试')
+  assert.ok(menu.body.includes('1. Sample'))
+  assert.equal(queue.s.jobs.length,0)
+  const answer={token:menu.token,text:'1 示例聊天\nReply with OK.'}
+  inbox=[answer,answer]
+  await mail.poll()
+  await until(()=>queue.s.jobs[0]?.state==='done' && dispatches.some(x=>x.kind==='done'))
+  assert.equal(queue.s.jobs.length,1)
+  assert.equal(count,1)
+  const reader=new Rpc(queue.api.file())
+  try{
+    await reader.init()
+    const {thread}=await reader.call('thread/read',{threadId:queue.s.jobs[0].thread,includeTurns:false})
+    assert.equal(thread.projectId,id)
+    assert.equal(thread.name,'示例聊天')
+    console.log('PASS | menu reply -> exactly one persistent, named project chat -> completion mail')
+  }finally{reader.close()}
+}
 try {
   await mail.config()
   assert.equal(mail.desktopOn(),true)
+  if(project)await testProject()
+  else {
   queue.newTask(folder,'Reply OK.')
   await until(()=>queue.s.jobs[0].thread)
   const initial=queue.s.jobs[0]
@@ -145,6 +181,7 @@ try {
     assert.equal(steered,true)
     assert.equal(count,5)
     console.log('PASS | active desktop accepted one queued answer with no background takeover')
+  }
   }
 }finally{
   unblock?.()

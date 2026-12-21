@@ -1,5 +1,7 @@
 import {expect,test,afterEach} from 'bun:test'
 import {Mail} from '../lib/engine.mjs'
+import {inquiry,selection} from '../lib/projects.mjs'
+import {summary} from '../lib/rollout.mjs'
 import {artifacts,answers,normalize,inspect,cleanText,threadLabel,errorSummary,recentThreads,locate} from '../lib/rollout.mjs'
 import {Database} from 'bun:sqlite'
 import {onRequest} from '../observe.hooks.mjs'
@@ -26,6 +28,59 @@ function fixture(){
   f.tick=async()=>{await f.mail.tick();await Bun.sleep(2)}
   return f
 }
+test('project questions are separate from task input and require a menu selection',()=>{
+  for(const text of ['请问哪些项目可以新建聊天？','我能在哪些项目里开新会话','有哪些项目能够新建聊天？','当前有哪些项目？','我想先询问一下哪些项目能够新建聊天'])
+    expect(inquiry(text)).toEqual({device:''})
+  expect(inquiry('【办公电脑】有哪些项目？')).toEqual({device:'办公电脑'})
+  for(const text of ['1 帮我检查项目','帮我看看项目代码','哪些项目有错误？','查询项目\n另外再做一件事'])expect(inquiry(text)).toBeNull()
+  const rows=[{name:'同名'},{name:'同名'},{name:'工作'}]
+  expect(selection('2 修复页面\n请修改标题',rows)).toEqual({row:rows[1],title:'修复页面',text:'请修改标题'})
+  expect(selection('工作\n检查项目',rows).row).toBe(rows[2])
+  for(const text of ['0 hello','4 hello','同名\nhello','D:/other\nhello','1'])expect(selection(text,rows)).toBeNull()
+})
+test('project inquiries work without a pending email, bind the chosen row and reject replay',async()=>{
+  const f=fixture(),created=[]
+  const rows=[{name:'工作',id:randomUUID(),cwd:'D:/private/path'}]
+  f.mail.api.resume=()=>({projectList:async()=>rows,projectTask:(...args)=>created.push(args)})
+  f.mail.set({deviceId:'工作电脑'})
+  await f.mail.config()
+  f.answers=[{uid:1,inquiry:true,subject:'【别的电脑】有哪些项目？'}]
+  await f.mail.poll();expect(f.mail.s.items).toHaveLength(0)
+  f.answers=[{uid:2,inquiry:true,text:'哪些项目可以新建聊天？'}]
+  await f.mail.poll();await f.tick()
+  expect(f.sent[0].kind).toBe('projects')
+  expect(f.sent[0].deviceId).toBe('工作电脑')
+  expect(JSON.stringify(f.sent[0])).not.toContain('D:/private')
+  const reply={token:f.sent[0].token,text:'1 检查进度'}
+  f.answers=[reply,reply]
+  await f.mail.poll();await f.mail.poll()
+  expect(created).toHaveLength(1)
+  expect(created[0][0]).toEqual(rows[0]);expect(created[0][2]).toBe('检查进度')
+  expect(f.mail.s.items[0].choices).toBeUndefined()
+  expect(f.mail.s.items[0].token).toBeUndefined()
+})
+test('device identifiers survive restarts and invalidate menus without invalidating regular tasks',async()=>{
+  const f=fixture()
+  const old=f.mail.view().deviceId
+  expect(old).toMatch(/^PC-[0-9A-F]{8}$/)
+  f.restart();expect(f.mail.view().deviceId).toBe(old)
+  await f.mail.config()
+  for(const id of ['','a\nb','[a]','a'.repeat(33)])expect(()=>f.mail.set({deviceId:id})).toThrow()
+  f.mail.api.resume=()=>({projectList:async()=>[{name:'项目',id:randomUUID()}]})
+  await f.mail.projectMenu('menu')
+  const scope=f.mail.s.replyScope
+  f.mail.set({deviceId:'台式机'})
+  expect(f.mail.s.items[0].state).toBe('expired')
+  expect(f.mail.s.replyScope).toBe(scope)
+  f.restart();expect(f.mail.view().deviceId).toBe('台式机')
+})
+test('code blocks keep indentation, backticks and operators while credentials stay hidden',()=>{
+  const code='    # note\n    print(x ** 2)\n    console.log(\x60hi\x60)'
+  const final='a'.repeat(6900)+'\n\x60\x60\x60python\n'+code+'\npassword="HIDE_ME"\n\x60\x60\x60\n-----BEGIN PRIVATE KEY-----\nHIDE_ME\n-----END PRIVATE KEY-----'
+  const body=summary({final,start:0,end:5000})
+  expect(body).toContain(code);expect(body).not.toContain('HIDE_ME')
+  expect(body).not.toContain('代码见原会话')
+})
 test('resume turn registration survives restart, stale history and a fast completion without a gateway hook',async()=>{
   const f=fixture(),thread=f.s.thread,turn=randomUUID()
   await f.mail.config()

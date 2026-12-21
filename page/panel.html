@@ -3,11 +3,14 @@
 <header><div><small>MAGPIE　/　CODEX</small><h1>任务邮件</h1></div><button id="power" disabled>正在连接</button></header>
 <div id="alert" role="status" hidden></div>
 <section class="account">
+<div class="row device"><label for="deviceId">电脑 ID</label><input type="text" id="deviceId" maxlength="32" autocomplete="off" disabled><button id="saveId" disabled>保存 ID</button></div>
+<p class="id-note">显示在每封邮件的主题和正文。可用中文、字母、数字、空格、点、下划线和短横线。修改后旧项目清单失效。</p>
 <div class="row"><div><span>发件与收信</span><strong id="from">—</strong></div><button id="setup">邮箱设置</button></div>
 <div class="route">↓　SMTP / IMAP　·　TLS</div>
 <div class="row"><div><span>接收与回复</span><strong id="to">—</strong></div><button id="test">发送测试邮件</button></div>
 </section>
 <section class="switches">
+<label><div>用邮件新建项目聊天<p id="projectHelp">发邮件询问“哪些项目可以新建聊天？”，回复所选电脑的清单即可。新聊天会在本机已有项目中运行。</p></div><input id="projects" type="checkbox" disabled></label>
 <label><div>附上本轮成果<p>只发送最终答复中链接的本轮新增或修改的项目文件，每轮最多 8 个。未附上的原因见投递记录。</p></div><input id="attachments" type="checkbox"></label>
 <label><div>单封附件上限<p>按附件原始大小合计，邮件编码后会更大。服务器声明的上限较低时会自动下调。</p></div>
 <select id="attachmentMiB" aria-label="单封附件上限" disabled>
