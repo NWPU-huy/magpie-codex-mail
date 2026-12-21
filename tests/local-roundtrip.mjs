@@ -12,10 +12,14 @@ import {Store} from '../../magpie-codex-resume/lib/store.mjs'
 const folder = mkdtempSync(join(tmpdir(),'magpie-codex-local-'))
 process.env.CODEX_HOME=folder
 let count=0,answered=false,followed=false
+let unblock,owner,steered=false
+const active=process.argv.includes('--active')
 const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req){
   if (!new URL(req.url).pathname.endsWith('/responses')) return new Response('not found',{status:404})
   const input=await req.json()
   count++
+  if(active && count===4)await new Promise(resolve=>{unblock=resolve})
+  if(active && count===5)steered=JSON.stringify(input.input).includes('ACTIVE_ANSWER')
   if(count===1)console.log('Input tools', input.tools.filter(t=>t.name?.includes('user_input')).map(t=>t.name))
   if(count===2)answered=JSON.stringify(input.input).includes('MAIL_ANSWER_OK')
   if(count===3)followed=JSON.stringify(input.input).includes('QQ_MAIL_FOLLOWUP_TEST')
@@ -49,9 +53,13 @@ import {Mail} from '../lib/engine.mjs'
 import {Store as MailStore} from '../lib/store.mjs'
 // Keep the first app-server alive after completing its turn, like Desktop.
 let releaseWriter
+const closed=process.argv.includes('--closed')
+const fallback=process.argv.includes('--fallback')
+if(fallback)api.writerFree=()=>false
 api.rpc=(file,onEvent,onClose)=>{
   const rpc=new Rpc(file,onEvent,onClose)
-  if(!releaseWriter){
+  if(!releaseWriter && !closed && !fallback){
+    owner=rpc
     releaseWriter=rpc.close.bind(rpc)
     rpc.close=()=>{}
   }
@@ -93,25 +101,55 @@ try {
   assert.equal(dispatches.length,2)
   assert.equal(answered,true)
   console.log('Live structured input confirmed and final notification prepared')
+  if(closed||fallback){
+    await Bun.sleep(5500)
+  }
   mail.accept(mail.s.items[1],'QQ_MAIL_FOLLOWUP_TEST')
   offset+=20000
-  await until(()=>mail.s.items[1].execution==='submitted')
-  assert.equal(queue.s.jobs[1].state,'submitted')
-  console.log('Reply submitted while original app-server is still open')
+  if(!closed){
+    await until(()=>mail.s.items[1].execution==='submitted')
+    assert.equal(queue.s.jobs[1].state,'submitted')
+    if(fallback){
+      await until(()=>queue.s.jobs[1].queuedId)
+      offset+=31000
+    }else console.log('Reply submitted while original app-server is still open')
+  }
   await until(()=>queue.s.jobs[1]?.state==='done')
   assert.equal(mail.s.items[1].execution,'done')
   assert.equal(queue.s.jobs[1].thread,initial.thread)
   assert.notEqual(queue.s.jobs[1].turn,initial.turn)
   assert.equal(count,3)
   assert.equal(followed,true)
-  assert.equal(snapshot(locate(initial.thread,folder)).userClientId,queue.s.jobs[1].id)
+  if(!closed && !fallback)assert.equal(snapshot(locate(initial.thread,folder)).userClientId,queue.s.jobs[1].id)
   await until(()=>dispatches.some(m=>m.kind==='done' && m.turn===queue.s.jobs[1].turn))
   assert.equal(dispatches.filter(m=>m.kind==='done' && m.turn===queue.s.jobs[1].turn).length,1)
   assert.equal(dispatches.length,3)
-  console.log('PASS | original Codex app-server consumed one synthetic QQ reply without closing')
+  console.log('PASS | exactly one synthetic QQ reply',closed?'without a desktop owner':fallback?'after confirmed withdrawal':'with the original desktop open')
+  if(active){
+    const threadId=initial.thread
+    const start=await owner.call('turn/start',{threadId,input:[{type:'text',text:'Continue working',text_elements:[]}]})
+    await until(()=>unblock && snapshot(locate(threadId,folder)).turn===start.turn.id)
+    assert.equal(queue.api.writerFree(threadId),false)
+    // Supply an open async desktop question, while the actual model stream
+    // is held in progress. Use the real queue and writer in separate processes.
+    mail.questionOpen=()=>true
+    offset+=20000
+    assert.equal(queue.mailFollowup(threadId,start.turn.id,'ACTIVE_ANSWER','active',mail.s.replyScope,now()+60000,'question'),'queued')
+    const job=queue.s.jobs.at(-1)
+    await until(()=>job.queuedId)
+    offset+=31000
+    await queue.tick()
+    assert.equal(job.state,'submitted')
+    unblock()
+    await until(()=>job.state==='done')
+    assert.equal(steered,true)
+    assert.equal(count,5)
+    console.log('PASS | active desktop accepted one queued answer with no background takeover')
+  }
 }finally{
+  unblock?.()
   releaseWriter?.()
   store.close();db.close();server.stop(true)
-  await Bun.sleep(2200)
+  await Bun.sleep(5400)
   try {rmSync(folder,{recursive:true,force:true,maxRetries:3,retryDelay:200})} catch { console.log('Temporary mock files remain in',folder) }
 }

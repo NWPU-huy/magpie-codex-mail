@@ -26,7 +26,7 @@ function render(x){
   $('desktop').disabled=!s.enabled||!s.replies||!s.bridge
   $('errors').checked=s.errors
   $('errors').disabled=!s.enabled
-  $('bridge').textContent=s.bridge?'已连接续跑插件。只接收指定邮箱的回复。':'等待连接新版 Codex 续跑插件。'
+  $('bridge').textContent=!s.bridge?'等待连接新版 Codex 续跑插件。':s.smartDelivery?'已连接续跑插件。只接收指定邮箱的回复。':'当前续跑插件仅支持旧版投递，请升级到 0.1.8 或更高版本。'
   $('watch').textContent='跟踪中 '+s.watch+' 项'
   $('time').textContent=s.lastPoll?'最近收信检查 '+time(s.lastPoll):'有可回复邮件时开始检查'
   $('track').disabled=!s.enabled||!s.configured

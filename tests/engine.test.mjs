@@ -343,6 +343,24 @@ test('blocked tool questions require explicit corresponding answers and stop on 
   f.mail.resolved(p.threadId,1);f.mail.accept(j,'1');expect(a).toHaveLength(0)
   expect(f.mail.ask({...p,questions:[{question:'Input code',isSecret:true}]},()=>{})).toBeFalse()
 })
+test('only an open asynchronous desktop question uses smart delivery during its own live turn',async()=>{
+  for(const mode of ['active','closed','sync','disabled','stale']){
+    const f=fixture()
+    const queue=f.mail.api.resume()
+    queue.smartDelivery=true;f.mail.api.resume=()=>queue
+    f.s.status='active';f.s.questions=[{id:'Q',at:now,qs,async:mode!=='sync'}]
+    f.mail.watch(f.s.thread);f.now+=5000;await f.tick()
+    expect(f.mail.view().smartDelivery).toBeTrue()
+    const j=f.mail.s.items[0]
+    if(mode==='disabled')f.mail.set({desktop:false})
+    if(mode==='closed')f.s.questions[0].closed=true
+    if(mode==='stale')f.s.turn=randomUUID()
+    expect(f.mail.questionOpen(j.thread,j.turn,'Q')).toBe(['active','disabled'].includes(mode))
+    f.mail.accept(j,'选蓝色');await f.tick();await f.tick()
+    expect(f.submitted.length).toBe(mode==='active'?1:0)
+    if(mode==='active')expect(f.submitted[0][6]).toBe('Q')
+  }
+})
 test('desktop question defers to turn end and expires on manual response',async()=>{
   for(const closed of [true,false]){
     const f=fixture()
