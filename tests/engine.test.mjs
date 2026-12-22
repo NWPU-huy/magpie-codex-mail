@@ -513,7 +513,10 @@ test('questions parse multi-row answers, sensitive questions and external URLs s
   expect(answers(multi,'1. A\n2. 说明').note.answers).toEqual(['说明'])
   expect(answers(multi,'一行')).toBeNull()
   expect(artifacts('[文件](</D:/项目/文 件.pdf>) [网址](https://example.org) [图](./a.png)')).toEqual(['/D:/项目/文 件.pdf','./a.png'])
-  expect(artifacts('[报告](D:/项目/报告(修订).pdf) [图](./图(1).png) [外部](https://example.org/a(b).pdf) :codex-file-citation{path="source.pdf" purpose="source"}')).toEqual(['D:/项目/报告(修订).pdf','./图(1).png'])
+  const cited='[报告](D:/项目/报告(修订).pdf) [图](./图(1).png) [外部](https://example.org/a(b).pdf) :codex-file-citation{path="D:/项目/最终报告.pptx" purpose="output"} :codex-file-citation{path="D:/项目/源文件.docx" purpose="source"}'
+  expect(artifacts(cited)).toEqual(['D:/项目/报告(修订).pdf','./图(1).png','D:/项目/最终报告.pptx'])
+  expect(cleanText(cited)).toContain('文件见附件')
+  expect(cleanText(cited)).not.toContain('D:/项目/最终报告.pptx')
   expect(cleanText('结果\nAPI_KEY=fake_key')).not.toContain('fake_key')
 })
 test('incremental desktop records handle async acknowledgement and manual answers',()=>{
