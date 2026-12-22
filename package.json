@@ -1,6 +1,6 @@
 {
   "name":"magpie-codex-mail",
-  "version":"0.1.14",
+  "version":"0.1.15",
   "description":"Codex 邮件 · 任务简报、成果附件和邮件回复",
   "type":"module",
   "main":"plugin.mjs",
